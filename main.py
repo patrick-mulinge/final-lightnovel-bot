@@ -253,6 +253,33 @@ BOREAL_OTHER_GROUP = "@selesste"
 OTHER_GROUP_ID = "@patiorjunrick1"
 BLOCKED_GROUP_USERNAME = "@hi"
 ADMIN_USER_ID = [7994985826,  8402824940, 7378945311]
+FINAL_BOT_USERNAME = (os.environ.get("FINAL_BOT_USERNAME") or "final_lightnovel_bot").strip().lstrip("@")
+PATIOR_BOT_USERNAME = (os.environ.get("PATIOR_BOT_USERNAME") or "patior_bot").strip().lstrip("@")
+PATIOR_BOT_TOKEN = (
+    os.environ.get("PATIOR_BOT_TOKEN")
+    or os.environ.get("WTR_BOT_TOKEN")
+    or os.environ.get("BOT_TOKENn")
+    or ""
+).strip()
+HANDOFF_GROUP = (os.environ.get("HANDOFF_GROUP") or "@patiorjunrick1").strip() or "@patiorjunrick1"
+# --- WTR chapter Postgres (separate VPS DB — NOT the Northflank task queue) ---
+# Only used to read wtrlab chapter_pull counts for /cap and cross-bot limit checks.
+# Optional on final; if unset, chapter-usage lines on /cap show "needs CHAPTER_DATABASE_URL".
+CHAPTER_DATABASE_URL = (os.environ.get("CHAPTER_DATABASE_URL") or "").strip()
+WTR_PREMIUM_CHAPTERS_PER_DAY = int(os.environ.get("WTR_PREMIUM_CHAPTERS_PER_DAY", "1000") or "1000")
+WTR_PREMIUM_TASKS_PER_DAY = int(os.environ.get("WTR_PREMIUM_TASKS_PER_DAY", "3") or "3")
+
+def _parse_id_set(raw):
+    out = set()
+    for part in re.split(r"[,;\s]+", (raw or "").strip()):
+        if part.lstrip("-").isdigit():
+            out.add(int(part))
+    return out
+
+WTR_ADMIN_USER_IDS = _parse_id_set(os.environ.get("WTR_ADMIN_USER_IDS", ""))
+if PATIOR_BOT_TOKEN and PATIOR_BOT_TOKEN == TOKEN:
+    PATIOR_BOT_TOKEN = ""
+
 UPLOAD_RETRY_DELAY_MINUTES = 10
 UPLOAD_RETRY_KEEP_HOURS = 12
 UPLOAD_RETRY_SECOND_DELAY_MINUTES = 20
@@ -328,11 +355,14 @@ def force_v4(version=None):
 WORKER_ENABLED = not (V3_DISABLED and ALLOWED_CRAWLER == "v3")
 
 # ---------------------- DATABASE ----------------------
-DB_HOST = "primary.final-lightnovel-bot-task-queue--87srfx6hrv5l.addon.code.run"
-DB_PORT = 29301
-DB_NAME = "_4f9e4d342580"
-DB_USER = "_c676b0c0215f5654"
-DB_PASSWORD = os.environ.get("DB_PASSWORD", "")
+# --- Shared TASK queue Postgres (Northflank) ---
+# Same DB both bots use. Final writes `tasks`; WTR writes `wtrlab_tasks`.
+# Host/port/name/user may be overridden by env; password is always from .env.
+DB_HOST = (os.environ.get("DB_HOST") or "primary.final-lightnovel-bot-task-queue--87srfx6hrv5l.addon.code.run").strip()
+DB_PORT = int(os.environ.get("DB_PORT") or "29301")
+DB_NAME = (os.environ.get("DB_NAME") or "_4f9e4d342580").strip()
+DB_USER = (os.environ.get("DB_USER") or "_c676b0c0215f5654").strip()
+DB_PASSWORD = (os.environ.get("DB_PASSWORD") or "").strip()
 
 def get_db_connection():
     try:
@@ -404,6 +434,8 @@ def setup_tasks_table():
             cur.execute("ALTER TABLE tasks ADD COLUMN IF NOT EXISTS cache_novel_id TEXT;")
             cur.execute("ALTER TABLE tasks ADD COLUMN IF NOT EXISTS error TEXT;")
             cur.execute("ALTER TABLE tasks ADD COLUMN IF NOT EXISTS output_format TEXT NOT NULL DEFAULT 'epub';")
+            cur.execute("ALTER TABLE tasks ADD COLUMN IF NOT EXISTS origin_bot TEXT;")
+            cur.execute("ALTER TABLE tasks ADD COLUMN IF NOT EXISTS origin_chat_id BIGINT;")
             # Cross-worker /progress fields (written every progress tick)
             cur.execute("ALTER TABLE tasks ADD COLUMN IF NOT EXISTS progress_done INT;")
             cur.execute("ALTER TABLE tasks ADD COLUMN IF NOT EXISTS progress_total INT;")
@@ -719,6 +751,89 @@ def setup_site_management_tables():
         print(f"[DB SETUP ERROR] site management: {error}")
     finally:
         conn.close()
+
+
+def setup_cross_bot_tables():
+    """Shared WTR tables so this bot can queue onto @patior_bot and read its limits."""
+    conn = get_db_connection()
+    if not conn:
+        return
+    try:
+        with conn.cursor() as cur:
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS wtrlab_tasks (
+                    id BIGSERIAL PRIMARY KEY,
+                    chat_id BIGINT NOT NULL,
+                    user_id BIGINT NOT NULL,
+                    username TEXT,
+                    first_name TEXT,
+                    last_name TEXT,
+                    url TEXT NOT NULL,
+                    chapter_range TEXT NOT NULL DEFAULT 'all',
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    queue TEXT NOT NULL DEFAULT 'normal',
+                    priority INT NOT NULL DEFAULT 0,
+                    auto_continue BOOLEAN NOT NULL DEFAULT FALSE,
+                    novel_title TEXT,
+                    total_chapters INT,
+                    error TEXT,
+                    server_id TEXT,
+                    run_id TEXT,
+                    run_next INT NOT NULL DEFAULT 0,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                    completed_at TIMESTAMPTZ,
+                    last_progress_at TIMESTAMPTZ,
+                    paused_until TIMESTAMPTZ,
+                    novel_key TEXT,
+                    origin_bot TEXT,
+                    origin_chat_id BIGINT
+                );
+            """)
+            cur.execute("ALTER TABLE wtrlab_tasks ADD COLUMN IF NOT EXISTS novel_key TEXT;")
+            cur.execute("ALTER TABLE wtrlab_tasks ADD COLUMN IF NOT EXISTS origin_bot TEXT;")
+            cur.execute("ALTER TABLE wtrlab_tasks ADD COLUMN IF NOT EXISTS origin_chat_id BIGINT;")
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS wtrlab_premium (
+                    user_id BIGINT PRIMARY KEY,
+                    plan TEXT NOT NULL DEFAULT '1000_priority',
+                    expires_at TIMESTAMPTZ NOT NULL,
+                    granted_by BIGINT,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                );
+            """)
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS wtrlab_config (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL,
+                    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                    updated_by BIGINT
+                );
+            """)
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS wtrlab_user_bans (
+                    user_id BIGINT PRIMARY KEY,
+                    banned_until TIMESTAMPTZ,
+                    reason TEXT,
+                    banned_by BIGINT,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                );
+            """)
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS wtrlab_user_limits (
+                    user_id BIGINT PRIMARY KEY,
+                    chapter_cap INT NOT NULL,
+                    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                );
+            """)
+            conn.commit()
+            print("[DB] cross-bot tables ready")
+    except Exception as error:
+        conn.rollback()
+        print(f"[DB SETUP ERROR] cross-bot: {error}")
+    finally:
+        conn.close()
+
 conn = get_db_connection()
 if conn:
     print("[DB] Connected successfully")
@@ -730,6 +845,7 @@ if conn:
     setup_user_controls_table()
     setup_pending_uploads_table()
     setup_site_management_tables()
+    setup_cross_bot_tables()
     if V3_DISABLED:
         _mconn = get_db_connection()
         if _mconn:
@@ -769,6 +885,7 @@ pending_cancel_tasks = {}  # user_id -> ordered list of cancelable tasks, expire
 pending_reply_states = {}  # chat_id -> {token, user_id, kind}; timed text-reply prompts only
 
 pending_range_state = {}  # user_id -> {token, chat_id, url, version, title, total_chapters, user_id, username, first_name, last_name}
+pending_handoff = {}  # user_id -> cross-bot handoff state (to WTR)
 
 REPLY_PROMPT_TIMEOUT_SECONDS = 600
 
@@ -809,6 +926,81 @@ def normalize_site_domain(value: str):
 
 def get_url_host(url: str):
     return normalize_site_domain(url)
+
+
+# ---------------------- GOOGLE SHARE / SHORT LINK RESOLVE ----------------------
+SHARE_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
+)
+
+def _url_host(url: str) -> str:
+    try:
+        return (urllib.parse.urlsplit((url or "").strip()).hostname or "").lower()
+    except Exception:
+        return ""
+
+def is_google_share_url(url: str) -> bool:
+    host = _url_host(url)
+    if host in ("share.google", "www.share.google"):
+        return True
+    try:
+        path = urllib.parse.urlsplit(url).path or ""
+    except Exception:
+        return False
+    return host in ("www.google.com", "google.com") and path.startswith("/share.google")
+
+def _is_google_host(host: str) -> bool:
+    host = (host or "").lower()
+    return (
+        host == "google.com"
+        or host.endswith(".google.com")
+        or host in ("share.google", "www.share.google", "g.co", "goo.gl")
+    )
+
+def is_wtr_lab_url(url: str) -> bool:
+    host = _url_host(url)
+    return host in ("wtr-lab.com", "www.wtr-lab.com")
+
+def resolve_google_share(url: str, timeout: int = 15):
+    """Follow share.google (and similar) to the real novel URL.
+    Returns (resolved_url, error_or_None). Non-share links are returned unchanged.
+    """
+    raw = (url or "").strip()
+    if not is_google_share_url(raw):
+        return raw, None
+    try:
+        response = requests.get(
+            raw,
+            timeout=timeout,
+            allow_redirects=True,
+            headers={"User-Agent": SHARE_UA, "Accept": "text/html,application/xhtml+xml"},
+        )
+    except Exception as error:
+        return raw, f"Could not open that Google share link ({type(error).__name__})."
+    page = response.text or ""
+    candidates = []
+    patterns = [
+        r'rel=["\']canonical["\'][^>]*href=["\']([^"\']+)',
+        r'href=["\']([^"\']+)["\'][^>]*rel=["\']canonical["\']',
+        r'property=["\']og:url["\'][^>]*content=["\']([^"\']+)',
+        r'content=["\']([^"\']+)["\'][^>]*property=["\']og:url["\']',
+    ]
+    for pattern in patterns:
+        found = re.search(pattern, page, flags=re.I)
+        if found:
+            candidates.append(html.unescape(found.group(1).strip()))
+    final_url = response.url or ""
+    if final_url:
+        candidates.append(final_url)
+    for candidate in candidates:
+        if candidate.startswith("//"):
+            candidate = "https:" + candidate
+        host = _url_host(candidate)
+        if host and not _is_google_host(host):
+            return candidate, None
+    return raw, "Could not read the real website behind that Google share link."
+
 
 
 def url_matches_domain(url: str, domain: str) -> bool:
@@ -4122,6 +4314,361 @@ def upload_external_fallback(upload_id, task_id, chat_id, title, file_path):
         print(f"[EXTERNAL UPLOAD SUCCESS] Task {task_id}")
     else:
         print(f"[EXTERNAL UPLOAD FAILED] Task {task_id}")
+
+# ---------------------- CROSS-BOT (WTR / @patior_bot) ----------------------
+def _wtr_config_map():
+    conn = get_db_connection()
+    if not conn:
+        return {}
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT key, value FROM wtrlab_config")
+            rows = cur.fetchall() or []
+        out = {}
+        for row in rows:
+            if isinstance(row, dict):
+                out[str(row.get("key") or "").upper()] = row.get("value")
+            else:
+                out[str(row[0] or "").upper()] = row[1]
+        return out
+    except Exception as error:
+        print(f"[WTR CONFIG] {error}")
+        return {}
+    finally:
+        conn.close()
+
+def _wtr_chapter_pull_count(user_id: int):
+    """24h fresh chapter pulls on the WTR bot. None if CHAPTER_DATABASE_URL is unset."""
+    if not CHAPTER_DATABASE_URL:
+        return None
+    try:
+        conn = psycopg2.connect(CHAPTER_DATABASE_URL, connect_timeout=10)
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT COUNT(*) FROM chapter_pulls
+                    WHERE user_id = %s
+                      AND pulled_at >= NOW() - INTERVAL '24 hours'
+                    """,
+                    (int(user_id),),
+                )
+                row = cur.fetchone()
+                return int(row[0] if not isinstance(row, dict) else list(row.values())[0])
+        finally:
+            conn.close()
+    except Exception as error:
+        print(f"[WTR PULL COUNT] {error}")
+        return None
+
+def _wtr_is_premium(user_id: int):
+    conn = get_db_connection()
+    if not conn:
+        return False
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT 1 FROM wtrlab_premium
+                WHERE user_id = %s AND expires_at > NOW()
+                LIMIT 1
+                """,
+                (int(user_id),),
+            )
+            return bool(cur.fetchone())
+    except Exception:
+        return False
+    finally:
+        conn.close()
+
+def _wtr_ban_reason(user_id: int):
+    conn = get_db_connection()
+    if not conn:
+        return None
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT banned_until, reason FROM wtrlab_user_bans
+                WHERE user_id = %s
+                """,
+                (int(user_id),),
+            )
+            row = cur.fetchone()
+            if not row:
+                return None
+            until = row["banned_until"] if isinstance(row, dict) else row[0]
+            reason = row["reason"] if isinstance(row, dict) else row[1]
+            if until is not None:
+                try:
+                    import datetime as _dt
+                    now = _dt.datetime.now(getattr(until, "tzinfo", None))
+                    if until <= now:
+                        return None
+                except Exception:
+                    pass
+            return (reason or "banned").strip() or "banned"
+    except Exception as error:
+        print(f"[WTR BAN] {error}")
+        return None
+    finally:
+        conn.close()
+
+def _wtr_task_count(user_id: int) -> int:
+    conn = get_db_connection()
+    if not conn:
+        return 0
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT COUNT(*) AS c FROM wtrlab_tasks
+                WHERE user_id = %s
+                  AND status IN ('pending', 'running', 'done', 'failed', 'upload_failed')
+                  AND created_at >= NOW() - INTERVAL '24 hours'
+                """,
+                (int(user_id),),
+            )
+            row = cur.fetchone()
+            return int(row["c"] if isinstance(row, dict) else row[0])
+    except Exception as error:
+        print(f"[WTR TASK COUNT] {error}")
+        return 0
+    finally:
+        conn.close()
+
+def _wtr_same_link_retry(user_id: int, url: str) -> bool:
+    target = (url or "").rstrip("/").lower()
+    conn = get_db_connection()
+    if not conn:
+        return False
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT url, status FROM wtrlab_tasks
+                WHERE user_id = %s
+                  AND created_at >= NOW() - INTERVAL '24 hours'
+                ORDER BY id DESC LIMIT 50
+                """,
+                (int(user_id),),
+            )
+            for row in cur.fetchall() or []:
+                u = row["url"] if isinstance(row, dict) else row[0]
+                st = row["status"] if isinstance(row, dict) else row[1]
+                if (u or "").rstrip("/").lower() == target:
+                    return st != "done"
+            return False
+    except Exception:
+        return False
+    finally:
+        conn.close()
+
+def wtr_limits_snapshot(user_id: int) -> dict:
+    cfg = _wtr_config_map()
+    try:
+        chapter_cap = int(cfg.get("CHAPTER_CAP") or os.environ.get("WTR_CHAPTER_CAP") or os.environ.get("CHAPTER_CAP") or "0")
+    except ValueError:
+        chapter_cap = 0
+    try:
+        task_limit = int(cfg.get("DAILY_TASK_LIMIT") or os.environ.get("WTR_DAILY_TASK_LIMIT") or os.environ.get("DAILY_TASK_LIMIT") or "0")
+    except ValueError:
+        task_limit = 0
+    try:
+        prem_ch = int(cfg.get("PREMIUM_CHAPTERS_PER_DAY") or WTR_PREMIUM_CHAPTERS_PER_DAY)
+    except ValueError:
+        prem_ch = WTR_PREMIUM_CHAPTERS_PER_DAY
+    try:
+        prem_tasks = int(cfg.get("PREMIUM_TASKS_PER_DAY") or WTR_PREMIUM_TASKS_PER_DAY)
+    except ValueError:
+        prem_tasks = WTR_PREMIUM_TASKS_PER_DAY
+    is_admin = int(user_id) in WTR_ADMIN_USER_IDS
+    premium = _wtr_is_premium(user_id) and not is_admin
+    if is_admin:
+        chapter_cap = 0
+        task_limit = 0
+    elif premium:
+        chapter_cap = prem_ch
+        task_limit = prem_tasks
+    else:
+        # per-user override
+        conn = get_db_connection()
+        if conn:
+            try:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT chapter_cap FROM wtrlab_user_limits WHERE user_id = %s",
+                        (int(user_id),),
+                    )
+                    row = cur.fetchone()
+                    if row is not None:
+                        chapter_cap = int(row["chapter_cap"] if isinstance(row, dict) else row[0])
+            except Exception:
+                pass
+            finally:
+                conn.close()
+    used_tasks = _wtr_task_count(user_id)
+    used_chapters = _wtr_chapter_pull_count(user_id)
+    ban = _wtr_ban_reason(user_id)
+    return {
+        "chapter_cap": chapter_cap,
+        "task_limit": task_limit,
+        "used_tasks": used_tasks,
+        "used_chapters": used_chapters,
+        "premium": premium,
+        "admin": is_admin,
+        "ban": ban,
+    }
+
+def wtr_queue_block_reason(user_id: int, url: str) -> str | None:
+    snap = wtr_limits_snapshot(user_id)
+    if snap["ban"]:
+        return f"You are banned on @{PATIOR_BOT_USERNAME}: {snap['ban']}"
+    retry = _wtr_same_link_retry(user_id, url)
+    if snap["task_limit"] > 0 and not retry and snap["used_tasks"] >= snap["task_limit"]:
+        return (
+            f"You have hit your task limit on @{PATIOR_BOT_USERNAME} "
+            f"({snap['task_limit']} tasks / 24h)."
+        )
+    if (
+        snap["chapter_cap"] > 0
+        and snap["used_chapters"] is not None
+        and snap["used_chapters"] >= snap["chapter_cap"]
+        and not retry
+    ):
+        return (
+            f"You have hit your chapter limit on @{PATIOR_BOT_USERNAME} "
+            f"({snap['used_chapters']}/{snap['chapter_cap']} fresh chapters / 24h)."
+        )
+    return None
+
+def queue_wtr_task(
+    *,
+    chat_id: int,
+    user_id: int,
+    url: str,
+    chapter_range: str,
+    username=None,
+    first_name=None,
+    last_name=None,
+    origin_chat_id=None,
+):
+    """Insert into wtrlab_tasks. Returns (task_id, error)."""
+    if not is_wtr_lab_url(url):
+        return None, "Only wtr-lab.com links can be queued on that bot."
+    block = wtr_queue_block_reason(user_id, url)
+    if block:
+        return None, block
+    chapter_range = (chapter_range or "all").strip() or "all"
+    snap = wtr_limits_snapshot(user_id)
+    queue = "premium" if snap["premium"] or snap["admin"] else "normal"
+    priority = 10 if queue == "premium" else 0
+    m = re.search(r"/novel/(\d+)", url)
+    novel_key = m.group(1) if m else None
+    # duplicate active request
+    conn = get_db_connection()
+    if not conn:
+        return None, "Database error."
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT id FROM wtrlab_tasks
+                WHERE user_id = %s
+                  AND status IN ('pending', 'running', 'paused')
+                  AND rtrim(url, '/') = rtrim(%s, '/')
+                  AND lower(replace(chapter_range, ' ', '-')) = lower(replace(%s, ' ', '-'))
+                LIMIT 1
+                """,
+                (int(user_id), url, chapter_range),
+            )
+            if cur.fetchone():
+                return None, "You already have that novel (same range) pending/running on the other bot."
+            cur.execute(
+                """
+                INSERT INTO wtrlab_tasks (
+                    chat_id, user_id, username, first_name, last_name,
+                    url, chapter_range, status, queue, priority,
+                    auto_continue, novel_key, origin_bot, origin_chat_id,
+                    created_at, last_progress_at
+                ) VALUES (
+                    %s,%s,%s,%s,%s,%s,%s,'pending',%s,%s,FALSE,%s,'final',%s,NOW(),NOW()
+                )
+                RETURNING id
+                """,
+                (
+                    int(user_id),  # private chat id == user id for Telegram DMs
+                    int(user_id),
+                    username,
+                    first_name,
+                    last_name,
+                    url,
+                    chapter_range,
+                    queue,
+                    priority,
+                    novel_key,
+                    int(origin_chat_id) if origin_chat_id is not None else int(chat_id),
+                ),
+            )
+            row = cur.fetchone()
+            tid = int(row["id"] if isinstance(row, dict) else row[0])
+        conn.commit()
+        return tid, None
+    except Exception as error:
+        conn.rollback()
+        print(f"[QUEUE WTR] {error}")
+        return None, f"Queue error: {error}"
+    finally:
+        conn.close()
+
+def telegram_api_send_document(token: str, chat_id, file_path: str, caption: str = "") -> bool:
+    if not token or not file_path or not os.path.isfile(file_path):
+        return False
+    try:
+        size = os.path.getsize(file_path)
+    except OSError:
+        return False
+    if size > 48 * 1024 * 1024:
+        try:
+            requests.post(
+                f"https://api.telegram.org/bot{token}/sendMessage",
+                data={
+                    "chat_id": str(chat_id),
+                    "text": (
+                        f"{(caption or 'Your file is ready.')[:800]}\n\n"
+                        f"This file is over 48 MB, so get it from {HANDOFF_GROUP}."
+                    ),
+                },
+                timeout=30,
+            )
+        except Exception:
+            pass
+        return False
+    try:
+        with open(file_path, "rb") as fh:
+            resp = requests.post(
+                f"https://api.telegram.org/bot{token}/sendDocument",
+                data={"chat_id": str(chat_id), "caption": (caption or "")[:1024]},
+                files={"document": (os.path.basename(file_path), fh)},
+                timeout=300,
+            )
+        data = resp.json() if resp is not None else {}
+        return bool(data.get("ok"))
+    except Exception as error:
+        print(f"[RELAY DOC] {error}")
+        return False
+
+def relay_finished_file_to_origin(task: dict, file_path: str, caption: str = "") -> bool:
+    origin = str((task or {}).get("origin_bot") or "").lower()
+    if origin != "wtr":
+        return False
+    token = PATIOR_BOT_TOKEN
+    chat = (task or {}).get("origin_chat_id")
+    if not token or not chat:
+        return False
+    return telegram_api_send_document(token, chat, file_path, caption)
+
+
 # ---------------------- BOT COMMANDS ----------------------
 if SERVER_ID == "s4":
     @bot.message_handler(commands=['start'])
@@ -4131,6 +4678,7 @@ if SERVER_ID == "s4":
             "👋 Welcome! I can help you download novels.\n"
             "Use /search to find a novel by name.\n"
             "Use /download to start a download.\n"
+            "Or send #request followed by a title, e.g. #request vampire\n"
             "Use /cancel to stop all your ongoing or queued downloads.\n"
             "Use /retry after an EPUB reports missing chapters (available for 20 hours).\n"
             "  Shortcuts: /retry <task_id>  or  /retry <url>\n"
@@ -5804,6 +6352,291 @@ if SERVER_ID == "s4":
             return
         bot.answer_callback_query(call.id)
 
+
+    def offer_wtr_handoff(message, url, requester):
+        """WTR-Lab is not downloaded here; offer to queue it on @patior_bot."""
+        user_id = requester.id
+        chat_id = message.chat.id
+        token = uuid.uuid4().hex
+        pending_handoff[user_id] = {
+            "token": token,
+            "chat_id": chat_id,
+            "url": url,
+            "username": requester.username,
+            "first_name": requester.first_name,
+            "last_name": requester.last_name,
+            "expires": time.time() + REPLY_PROMPT_TIMEOUT_SECONDS,
+            "msgs": [],
+        }
+        markup = telebot.types.InlineKeyboardMarkup()
+        markup.add(
+            telebot.types.InlineKeyboardButton("Yes", callback_data=f"wtrh_yes:{token[:12]}"),
+            telebot.types.InlineKeyboardButton("No", callback_data=f"wtrh_no:{token[:12]}"),
+        )
+        text = (
+            f"This site is not supported by this bot.\n\n"
+            f"Go to @{PATIOR_BOT_USERNAME} to download it there. "
+            f"That bot has limits on the number of tasks and chapters a user can download per day.\n\n"
+            f"Do you want me to help you queue this novel there?\n\n"
+            f"🔗 {url}"
+        )
+        try:
+            msg = bot.send_message(chat_id, text, reply_markup=markup)
+            pending_handoff[user_id]["msgs"].append((chat_id, msg.message_id))
+        except Exception as error:
+            print(f"[WTR HANDOFF] {error}")
+            pending_handoff.pop(user_id, None)
+            return
+
+        def _expire(uid, tok):
+            time.sleep(REPLY_PROMPT_TIMEOUT_SECONDS)
+            state = pending_handoff.get(uid)
+            if not state or state.get("token") != tok:
+                return
+            pending_handoff.pop(uid, None)
+            for cid, mid in state.get("msgs") or []:
+                try:
+                    bot.delete_message(cid, mid)
+                except Exception:
+                    pass
+            send_temp_message(
+                state["chat_id"],
+                "This request has ended. Send the command again when you are ready.",
+                uid,
+            )
+
+        threading.Thread(target=_expire, args=(user_id, token), daemon=True).start()
+
+    def _handoff_token_ok(user_id, short_token):
+        state = pending_handoff.get(user_id)
+        if not state:
+            return None
+        if state.get("expires", 0) < time.time():
+            pending_handoff.pop(user_id, None)
+            return None
+        if not str(state.get("token") or "").startswith(short_token):
+            return None
+        return state
+
+    @bot.callback_query_handler(func=lambda c: (c.data or "").startswith("wtrh_"))
+    def handle_wtr_handoff_choice(call):
+        user_id = call.from_user.id
+        chat_id = call.message.chat.id
+        parts = (call.data or "").split(":", 1)
+        action = parts[0]
+        short = parts[1] if len(parts) > 1 else ""
+        state = _handoff_token_ok(user_id, short)
+        try:
+            bot.edit_message_reply_markup(chat_id, call.message.message_id, reply_markup=None)
+        except Exception:
+            pass
+        if not state:
+            bot.answer_callback_query(call.id, "Expired. Send the link again.")
+            return
+        if action == "wtrh_no":
+            pending_handoff.pop(user_id, None)
+            bot.answer_callback_query(call.id, "Not queued")
+            send_temp_message(
+                chat_id,
+                f"Okay. You can open @{PATIOR_BOT_USERNAME} yourself if you still want that novel.",
+                user_id,
+            )
+            return
+        if action != "wtrh_yes":
+            bot.answer_callback_query(call.id)
+            return
+        block = wtr_queue_block_reason(user_id, state["url"])
+        if block:
+            pending_handoff.pop(user_id, None)
+            bot.answer_callback_query(call.id, "Limit reached")
+            send_temp_message(chat_id, f"❌ {block}\n\nSend /cap to view limits.", user_id)
+            return
+        state["step"] = "range"
+        markup = telebot.types.InlineKeyboardMarkup()
+        markup.add(
+            telebot.types.InlineKeyboardButton("📚 All chapters", callback_data=f"wtrr_all:{short}"),
+            telebot.types.InlineKeyboardButton("↔️ Custom range", callback_data=f"wtrr_custom:{short}"),
+        )
+        try:
+            msg = bot.send_message(
+                chat_id,
+                (
+                    f"Select chapter range for @{PATIOR_BOT_USERNAME}.\n"
+                    "Bot limits apply for free and premium users on that bot — send /cap to view limits.\n\n"
+                    "📚 All chapters → full novel (subject to daily chapter limit)\n"
+                    "↔️ Custom range → e.g. 40-60 or 40 60"
+                ),
+                reply_markup=markup,
+            )
+            state.setdefault("msgs", []).append((chat_id, msg.message_id))
+        except Exception as error:
+            print(f"[WTR RANGE] {error}")
+        bot.answer_callback_query(call.id)
+
+    @bot.callback_query_handler(func=lambda c: (c.data or "").startswith("wtrr_"))
+    def handle_wtr_range_choice(call):
+        user_id = call.from_user.id
+        chat_id = call.message.chat.id
+        parts = (call.data or "").split(":", 1)
+        action = parts[0]
+        short = parts[1] if len(parts) > 1 else ""
+        state = _handoff_token_ok(user_id, short)
+        try:
+            bot.edit_message_reply_markup(chat_id, call.message.message_id, reply_markup=None)
+        except Exception:
+            pass
+        if not state:
+            bot.answer_callback_query(call.id, "Expired")
+            return
+        if action == "wtrr_custom":
+            send_temp_message(
+                chat_id,
+                "↔️ Send the chapter range, e.g. 40-60 or 40 60",
+                user_id,
+            )
+            register_timed_next_step(
+                chat_id, user_id, get_wtr_handoff_custom_range, "wtr_range", state["token"]
+            )
+            bot.answer_callback_query(call.id)
+            return
+        if action != "wtrr_all":
+            bot.answer_callback_query(call.id)
+            return
+        _finish_wtr_handoff(call.message, call.from_user, state, "all")
+        bot.answer_callback_query(call.id)
+
+    def get_wtr_handoff_custom_range(message, token):
+        user_id = message.from_user.id
+        chat_id = message.chat.id
+        _complete_timed_reply(chat_id, user_id)
+        state = pending_handoff.get(user_id)
+        if not state or state.get("token") != token:
+            send_temp_message(chat_id, "⌛ Session expired. Send the link again.", user_id)
+            return
+        text = (message.text or "").strip()
+        if text.startswith("/"):
+            pending_handoff.pop(user_id, None)
+            _dispatch_command(message)
+            return
+        parts = re.findall(r"\d+", text.replace("–", "-"))
+        if len(parts) != 2:
+            send_temp_message(chat_id, "❌ Invalid range. Use e.g. 40-60 or 40 60", user_id)
+            register_timed_next_step(
+                chat_id, user_id, get_wtr_handoff_custom_range, "wtr_range", token
+            )
+            return
+        start, end = int(parts[0]), int(parts[1])
+        if start < 1 or end < start:
+            send_temp_message(chat_id, "❌ Start must be ≥ 1 and ≤ end.", user_id)
+            register_timed_next_step(
+                chat_id, user_id, get_wtr_handoff_custom_range, "wtr_range", token
+            )
+            return
+        _finish_wtr_handoff(message, message.from_user, state, f"{start}-{end}")
+
+    def _finish_wtr_handoff(message, requester, state, chapter_range):
+        user_id = requester.id
+        chat_id = message.chat.id
+        pending_handoff.pop(user_id, None)
+        tid, err = queue_wtr_task(
+            chat_id=chat_id,
+            user_id=user_id,
+            url=state["url"],
+            chapter_range=chapter_range,
+            username=state.get("username") or requester.username,
+            first_name=state.get("first_name") or requester.first_name,
+            last_name=state.get("last_name") or requester.last_name,
+            origin_chat_id=chat_id,
+        )
+        if err:
+            send_temp_message(chat_id, f"❌ {err}\n\nSend /cap to view limits.", user_id)
+            return
+        token_note = ""
+        if not PATIOR_BOT_TOKEN:
+            token_note = (
+                f"\n\nThis server does not have PATIOR_BOT_TOKEN / BOT_TOKENn set, "
+                f"so the finished file cannot be pushed back into a @{PATIOR_BOT_USERNAME} chat "
+                f"from here. It will still go to {HANDOFF_GROUP}, and @{PATIOR_BOT_USERNAME} "
+                "will message you if you have already sent it /start."
+            )
+        send_temp_message(
+            chat_id,
+            (
+                f"✅ Queued on @{PATIOR_BOT_USERNAME} as task #{tid}.\n"
+                f"Range: {chapter_range}\n\n"
+                f"Please send /start to @{PATIOR_BOT_USERNAME} so it can privately message you "
+                f"when the download is complete, or go to {HANDOFF_GROUP} and wait for the file there."
+                f"{token_note}"
+            ),
+            user_id,
+            is_final=True,
+        )
+
+    @bot.message_handler(commands=["cap"])
+    def cmd_cap(message):
+        """Show this user's WTR (@patior_bot) limits from the shared DB."""
+        user_id = message.from_user.id
+        chat_id = message.chat.id
+        snap = wtr_limits_snapshot(user_id)
+        # final-bot personal limit
+        final_limit_line = ""
+        conn = get_db_connection()
+        if conn:
+            try:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT is_banned, daily_task_limit FROM user_controls WHERE user_id = %s",
+                        (user_id,),
+                    )
+                    row = cur.fetchone()
+                    if row:
+                        banned = row["is_banned"] if isinstance(row, dict) else row[0]
+                        dtl = row["daily_task_limit"] if isinstance(row, dict) else row[1]
+                        if banned:
+                            final_limit_line = "\n🚫 You are banned on this bot.\n"
+                        elif dtl is not None:
+                            final_limit_line = f"\n📚 This bot (/userlimit): {dtl} task(s) / 24h\n"
+            except Exception:
+                pass
+            finally:
+                conn.close()
+        if snap["admin"]:
+            chapter_block = f"⬇️ Fresh chapters on @{PATIOR_BOT_USERNAME}: unlimited (admin)"
+            task_block = "🗂 Tasks: unlimited (admin)"
+        else:
+            if snap["chapter_cap"] <= 0:
+                chapter_block = f"⬇️ Fresh chapters on @{PATIOR_BOT_USERNAME}: unlimited"
+            elif snap["used_chapters"] is None:
+                chapter_block = (
+                    f"⬇️ Fresh chapters on @{PATIOR_BOT_USERNAME}: cap {snap['chapter_cap']}/24h\n"
+                    "  (live usage needs CHAPTER_DATABASE_URL on this server)"
+                )
+            else:
+                left = max(0, snap["chapter_cap"] - snap["used_chapters"])
+                chapter_block = (
+                    f"⬇️ Fresh chapters on @{PATIOR_BOT_USERNAME}: "
+                    f"{left}/{snap['chapter_cap']} remaining (24h)"
+                )
+            if snap["task_limit"] <= 0:
+                task_block = f"🗂 Tasks on @{PATIOR_BOT_USERNAME}: unlimited"
+            else:
+                left_t = max(0, snap["task_limit"] - snap["used_tasks"])
+                task_block = (
+                    f"🗂 Tasks on @{PATIOR_BOT_USERNAME}: "
+                    f"{left_t}/{snap['task_limit']} remaining (24h)"
+                )
+        prem = "⭐ Premium active" if snap["premium"] else "Free tier"
+        if snap["ban"]:
+            prem = f"Banned: {snap['ban']}"
+        text = (
+            f"{chapter_block}\n{task_block}\n{prem}"
+            f"{final_limit_line}\n"
+            f"Other bot: @{PATIOR_BOT_USERNAME}\n"
+            f"Group fallback: {HANDOFF_GROUP}"
+        )
+        send_temp_message(chat_id, text, user_id)
+
+
     @bot.message_handler(commands=['download'])
     def download(message):
         user_id = message.from_user.id
@@ -5817,6 +6650,34 @@ if SERVER_ID == "s4":
             return
         send_prompt(message.chat.id, "Enter a novel URL or title:", user_id)
         register_timed_next_step(message.chat.id, user_id, get_url, "url", "v4")
+
+    # #request / #Request / #REQUEST … same flow as /download (search by title or URL)
+    @bot.message_handler(
+        func=lambda m: bool(
+            m.text
+            and re.match(r"(?is)^#request\b", (m.text or "").strip())
+        )
+    )
+    def hashtag_request(message):
+        """#request vampire  → same as /download vampire (search then pick sources)."""
+        user_id = message.from_user.id
+        text = (message.text or "").strip()
+        # Drop the leading #request token (any case); rest is title or URL
+        match = re.match(r"(?is)^#request\b\s*(.*)$", text)
+        value = (match.group(1) if match else "").strip()
+        if not value:
+            send_prompt(
+                message.chat.id,
+                "Enter a novel URL or title after #request, e.g.\n"
+                "#request vampire\n"
+                "or send /download",
+                user_id,
+            )
+            register_timed_next_step(message.chat.id, user_id, get_url, "url", "v4")
+            return
+        _clear_timed_reply(message.chat.id)
+        user_responded(user_id)
+        _handle_download_input(message, value, "v4")
 
     def get_version(message):
         version = force_v4(message.text.strip())
@@ -5895,13 +6756,6 @@ if SERVER_ID == "s4":
                         )
                         return False
                     remaining_tasks = max(0, daily_task_limit - task_count - 1)
-                # Send WTR-Lab tasks only to the separate local PC worker.
-                host = urllib.parse.urlparse(url).hostname or ""
-                if host.lower() in ("wtr-lab.com", "www.wtr-lab.com"):
-
-                    chapter_range = "1 10"
-                    total_chapters = 15
-
                 # Skip-scan race: scan may have finished on any worker before
                 # this task row exists. Read finished preview_requests by URL
                 # (shared DB) so title/chapter_count survive across processes.
@@ -6109,6 +6963,19 @@ if SERVER_ID == "s4":
     def _start_url_scan(message, url, version, requester):
         user_id = requester.id
         chat_id = message.chat.id
+
+        resolved, share_err = resolve_google_share(url)
+        if share_err:
+            send_temp_message(chat_id, f"⚠️ {share_err}", user_id)
+            return
+        if resolved != url:
+            print(f"[SHARE] {url} -> {resolved}")
+            url = resolved
+
+        # WTR-Lab is handled by @patior_bot (even if site_rules bans it here).
+        if is_wtr_lab_url(url):
+            offer_wtr_handoff(message, url, requester)
+            return
 
         banned_site = find_banned_site(url)
         if banned_site:
@@ -7124,6 +7991,57 @@ def crawl_task(task):
     task_id = task['id']
     novel_title = task.get("novel_title") or ""
 
+    resolved, share_err = resolve_google_share(url)
+    if share_err:
+        send_task_message(chat_id, f"⚠️ {share_err}", user_id)
+        mark_failed(task_id)
+        return
+    if resolved != url:
+        print(f"[SHARE] task={task_id} {url} -> {resolved}")
+        url = resolved
+        conn = get_db_connection()
+        if conn:
+            try:
+                with conn.cursor() as cur:
+                    cur.execute("UPDATE tasks SET url=%s WHERE id=%s", (url, task_id))
+                conn.commit()
+            except Exception as e:
+                print(f"[SHARE PERSIST] {e}")
+            finally:
+                conn.close()
+
+    if is_wtr_lab_url(url):
+        send_task_message(
+            chat_id,
+            (
+                "⚠️ This bot does not download wtr-lab.com.\n"
+                f"Send the link again and choose Yes to queue it on @{PATIOR_BOT_USERNAME}, "
+                "or open that bot yourself."
+            ),
+            user_id,
+            is_final=True,
+        )
+        conn = get_db_connection()
+        if conn:
+            try:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        UPDATE tasks
+                        SET status='cancelled', completed_at=NOW(),
+                            error='wtr-lab is handled by the other bot',
+                            retry_count=99
+                        WHERE id=%s AND status!='cancelled'
+                        """,
+                        (task_id,),
+                    )
+                conn.commit()
+            except Exception as e:
+                print(f"[WTR SKIP] {e}")
+            finally:
+                conn.close()
+        return
+
     print(
         f"[CRAWL START] server={SERVER_ID} task={task_id} "
         f"user={user_id} title={novel_title!r} range={chapter_range!r} "
@@ -7133,17 +8051,7 @@ def crawl_task(task):
     temp_folder = os.path.join("./novels", f"{user_id}_{task_id}_{uuid.uuid4().hex[:8]}")
     os.makedirs(temp_folder, exist_ok=True)
 
-    # ⚠️ wtr-lab warning (non-blocking)
-    if "wtr" in url.lower():
-        send_task_message(
-            chat_id,
-            "⚠️ Notice:\n"
-            "This bot currently does NOT fully support wtr-lab.\n\n"
-            "You'll probably receive an EPUB with the first ten chapters only.\n"
-            "send /webtoepub to see how to download from unsupported sites like wtr-lab",
-            user_id
-        )
-    elif any(site in url.lower() for site in ["novelhall", "fanmtl"]):
+    if any(site in url.lower() for site in ["novelhall", "fanmtl"]):
         send_task_message(
             chat_id,
             "⚠️ Notice:\nThis download might fail then retry once, please be patient.\n\n",
@@ -7968,6 +8876,9 @@ def crawl_task(task):
         )
 
         groups = [MY_GROUP_ID, OTHER_GROUP_ID, BOREAL_PRIVATE_GROUP_ID, BOREAL_OTHER_GROUP]
+        if task.get("origin_bot") and HANDOFF_GROUP:
+            if HANDOFF_GROUP not in groups and str(HANDOFF_GROUP) not in {str(g) for g in groups}:
+                groups.append(HANDOFF_GROUP)
         delay = 5
 
         # Wait for the early EPUB package (cover, synopsis, EPUB) if one is still
@@ -8044,8 +8955,12 @@ def crawl_task(task):
                     f"telegram_caption={getattr(user_msg, 'caption', None)!r}"
                 )
                 message_ids_to_forward.append(user_msg.message_id)
+            try:
+                relay_finished_file_to_origin(task, file_path, epub_caption)
+            except Exception as relay_err:
+                print(f"[RELAY] {relay_err}")
 
-            else:
+            if not user_msg:
                 # User chat is rate-limited / send failed → external fallback
                 # + mark upload_failed + direct-upload the EPUB to groups.
                 queued = queue_epub_upload_retry(task, file_path, epub_caption)
