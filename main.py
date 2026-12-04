@@ -431,6 +431,12 @@ def setup_tasks_table():
             cur.execute("ALTER TABLE tasks ADD COLUMN IF NOT EXISTS retry_expires_at TIMESTAMP;")
             cur.execute("ALTER TABLE tasks ADD COLUMN IF NOT EXISTS missing_chapters INT NOT NULL DEFAULT 0;")
             cur.execute("ALTER TABLE tasks ADD COLUMN IF NOT EXISTS retry_attempts INT NOT NULL DEFAULT 0;")
+            # Who triggered the current /retry, and what the task looked like before it,
+            # so cancelling a retry can put the task back exactly as it was.
+            cur.execute("ALTER TABLE tasks ADD COLUMN IF NOT EXISTS retry_by BIGINT;")
+            cur.execute("ALTER TABLE tasks ADD COLUMN IF NOT EXISTS retry_prev_status TEXT;")
+            cur.execute("ALTER TABLE tasks ADD COLUMN IF NOT EXISTS retry_prev_error TEXT;")
+            cur.execute("ALTER TABLE tasks ADD COLUMN IF NOT EXISTS retry_prev_completed_at TIMESTAMP;")
             cur.execute("ALTER TABLE tasks ADD COLUMN IF NOT EXISTS cache_novel_id TEXT;")
             cur.execute("ALTER TABLE tasks ADD COLUMN IF NOT EXISTS error TEXT;")
             cur.execute("ALTER TABLE tasks ADD COLUMN IF NOT EXISTS output_format TEXT NOT NULL DEFAULT 'epub';")
@@ -5147,7 +5153,11 @@ if SERVER_ID == "s4":
         )
         send_long_temp_message(message.chat.id, text, message.from_user.id)
     def cancel_selected_tasks(user_id, chat_id, task_ids):
-        """Cancel only task IDs that still belong to this user and are pending/running."""
+        """Cancel selected pending/running tasks the user owns, or retries the user started.
+
+        Cancelling a /retry does not mark the task cancelled: it just stops the retry and
+        puts the task back to the state it had before, so it can be retried again.
+        """
         if not task_ids:
             send_temp_message(chat_id, "ℹ️ No tasks were selected.", user_id)
             return
@@ -5158,20 +5168,39 @@ if SERVER_ID == "s4":
             return
 
         try:
+            cancelled_ids = []
+            stopped_retry_ids = []
             with conn.cursor() as cur:
                 cur.execute("""
-                    UPDATE tasks
-                    SET status = 'cancelled'
-                    WHERE user_id = %s
-                      AND id = ANY(%s)
+                    SELECT id, status, is_user_retry
+                    FROM tasks
+                    WHERE id = ANY(%s)
                       AND status IN ('pending', 'running')
-                    RETURNING id, status;
-                """, (user_id, task_ids))
+                      AND (user_id = %s OR (is_user_retry AND retry_by = %s))
+                    FOR UPDATE;
+                """, (task_ids, user_id, user_id))
+                rows = cur.fetchall()
 
-                cancelled_tasks = cur.fetchall()
+                for row in rows:
+                    if row["is_user_retry"] and row["status"] == "pending":
+                        # No worker has it yet: put it straight back as it was.
+                        if restore_retry_state(cur, row["id"], "pending"):
+                            stopped_retry_ids.append(row["id"])
+                            continue
+                    # Normal task, or a retry a worker is running (the worker hands
+                    # it back in its pre-retry state when it stops).
+                    cur.execute(
+                        "UPDATE tasks SET status = 'cancelled' WHERE id = %s;",
+                        (row["id"],),
+                    )
+                    if row["is_user_retry"]:
+                        stopped_retry_ids.append(row["id"])
+                    else:
+                        cancelled_ids.append(row["id"])
                 conn.commit()
 
-            if not cancelled_tasks:
+            handled = cancelled_ids + stopped_retry_ids
+            if not handled:
                 send_temp_message(
                     chat_id,
                     "ℹ️ None of those tasks were still pending or running.",
@@ -5181,20 +5210,28 @@ if SERVER_ID == "s4":
 
             # Stop only selected locally-running tasks.
             with running_lock:
-                for task in cancelled_tasks:
-                    cancel_event = running_processes.pop(task["id"], None)
+                for task_id in handled:
+                    cancel_event = running_processes.pop(task_id, None)
                     if cancel_event:
                         try:
                             cancel_event.set()
                         except Exception:
                             pass
 
-            cancelled_ids = ", ".join(str(task["id"]) for task in cancelled_tasks)
-            send_temp_message(
-                chat_id,
-                f"❌ Cancelled task(s): {cancelled_ids}",
-                user_id,
-            )
+            if cancelled_ids:
+                send_temp_message(
+                    chat_id,
+                    f"❌ Cancelled task(s): {', '.join(str(i) for i in cancelled_ids)}",
+                    user_id,
+                )
+            if stopped_retry_ids:
+                send_temp_message(
+                    chat_id,
+                    "⏹ Stopped retry for task(s): "
+                    f"{', '.join(str(i) for i in stopped_retry_ids)}. "
+                    "You can send /retry for it again.",
+                    user_id,
+                )
 
         except Exception as e:
             send_temp_message(chat_id, f"❌ Cancel failed: {e}", user_id)
@@ -5309,10 +5346,10 @@ if SERVER_ID == "s4":
                     cur.execute("""
                         SELECT id
                         FROM tasks
-                        WHERE user_id = %s
+                        WHERE (user_id = %s OR (is_user_retry AND retry_by = %s))
                           AND status IN ('pending', 'running')
                         ORDER BY id ASC;
-                    """, (user_id,))
+                    """, (user_id, user_id))
                     task_ids = [row["id"] for row in cur.fetchall()]
             finally:
                 conn.close()
@@ -5344,10 +5381,10 @@ if SERVER_ID == "s4":
                         created_at,
                         completed_at
                     FROM tasks
-                    WHERE user_id = %s
+                    WHERE (user_id = %s OR (is_user_retry AND retry_by = %s))
                       AND status IN ('pending', 'running')
                     ORDER BY id ASC;
-                """, (user_id,))
+                """, (user_id, user_id))
                 tasks = cur.fetchall()
         finally:
             conn.close()
@@ -5416,9 +5453,9 @@ if SERVER_ID == "s4":
                 cur.execute("""
                     SELECT COUNT(*) AS task_count
                     FROM tasks
-                    WHERE user_id = %s
+                    WHERE (user_id = %s OR (is_user_retry AND retry_by = %s))
                       AND status IN ('pending', 'running');
-                """, (user_id,))
+                """, (user_id, user_id))
                 task_count = cur.fetchone()["task_count"]
         finally:
             conn.close()
@@ -5726,10 +5763,19 @@ if SERVER_ID == "s4":
                         FROM tasks
                         WHERE id=%s
                           AND crawler_version='v4'
-                          AND status IN ('done', 'failed')
                           AND (
-                              missing_chapters > 0
-                              OR (error IS NOT NULL AND error LIKE 'Hard limit%%')
+                              (
+                                  status IN ('done', 'failed')
+                                  AND (
+                                      missing_chapters > 0
+                                      OR (error IS NOT NULL AND error LIKE 'Hard limit%%')
+                                  )
+                              )
+                              OR (
+                                  status = 'cancelled'
+                                  AND COALESCE(retry_count, 0) < 99
+                                  AND (error IS NULL OR error NOT LIKE 'wtr-lab%%')
+                              )
                           )
                           AND (
                               retry_expires_at > NOW()
@@ -5742,29 +5788,52 @@ if SERVER_ID == "s4":
                         SELECT *
                         FROM tasks
                         WHERE crawler_version='v4'
-                          AND status IN ('done', 'failed')
                           AND (
-                              missing_chapters > 0
-                              OR (error IS NOT NULL AND error LIKE 'Hard limit%%')
+                              (
+                                  status IN ('done', 'failed')
+                                  AND (
+                                      missing_chapters > 0
+                                      OR (error IS NOT NULL AND error LIKE 'Hard limit%%')
+                                  )
+                              )
+                              OR (
+                                  status = 'cancelled'
+                                  AND COALESCE(retry_count, 0) < 99
+                                  AND (error IS NULL OR error NOT LIKE 'wtr-lab%%')
+                              )
                           )
                           AND (
                               retry_expires_at > NOW()
                               OR retry_expires_at IS NULL
                           )
                           AND rtrim(url, '/') = rtrim(%s, '/')
-                        ORDER BY completed_at DESC NULLS LAST, id DESC
+                        ORDER BY (user_id = %s) DESC, id DESC
                         LIMIT 1
                         FOR UPDATE;
-                    """, (retry_url,))
+                    """, (retry_url, user_id))
 
                 task = cur.fetchone()
                 if not task:
                     conn.rollback()
                     return False, (
-                        "❌ No completed/failed v4 EPUB with missing chapters "
-                        "(or hard-stopped within the retry window) was found for that link/task."
+                        "❌ No completed, failed or cancelled v4 task that can be retried "
+                        "was found for that link/task (within the retry window)."
                     )
                 if not task['server_id']:
+                    if task['status'] == 'cancelled':
+                        # Cancelled before any worker started it: nothing is cached,
+                        # so just queue it again like a fresh task.
+                        cur.execute("""
+                            UPDATE tasks
+                            SET status='pending', completed_at=NULL, error=NULL,
+                                is_user_retry=FALSE, retry_by=NULL,
+                                retry_prev_status=NULL, retry_prev_error=NULL,
+                                retry_prev_completed_at=NULL,
+                                retry_attempts=retry_attempts + 1
+                            WHERE id=%s;
+                        """, (task['id'],))
+                        conn.commit()
+                        return True, f"🔁 Task {task['id']} was queued again."
                     conn.rollback()
                     return False, "❌ The original worker is unknown, so this EPUB cannot be retried safely."
 
@@ -5792,12 +5861,14 @@ if SERVER_ID == "s4":
                 # Prefer original server (cache lives there); clear completed_at so it runs again.
                 cur.execute("""
                     UPDATE tasks
-                    SET status='pending', completed_at=NULL, is_user_retry=TRUE,
+                    SET retry_prev_status=status, retry_prev_error=error,
+                        retry_prev_completed_at=completed_at, retry_by=%s,
+                        status='pending', completed_at=NULL, is_user_retry=TRUE,
                         retry_server_id=%s, retry_attempts=retry_attempts + 1,
                         retry_expires_at=COALESCE(retry_expires_at, NOW() + (%s * INTERVAL '1 hour')),
                         error=NULL
                     WHERE id=%s;
-                """, (task['server_id'], USER_RETRY_WINDOW_HOURS, task['id']))
+                """, (user_id, task['server_id'], USER_RETRY_WINDOW_HOURS, task['id']))
                 conn.commit()
         except Exception as error:
             try:
@@ -5834,8 +5905,9 @@ if SERVER_ID == "s4":
                     "/retry\n"
                     "/retry <task_id>\n"
                     "/retry <novel_url>\n\n"
-                    "Any completed/failed v4 task with missing chapters "
-                    "(within the 20-hour window) can be retried.",
+                    "Any completed, failed or cancelled v4 task that still has missing chapters "
+                    "(within the 20-hour window) can be retried. Your own task for a link "
+                    "is picked first; use a task ID to retry a specific one.",
                     user_id,
                 )
                 return
@@ -6418,6 +6490,21 @@ if SERVER_ID == "s4":
             return None
         return state
 
+    def _drop_handoff_msgs(state, only=None):
+        """Delete the handoff prompts once the user has answered (all, or just one)."""
+        if not state:
+            return
+        remaining = []
+        for cid, mid in state.get("msgs") or []:
+            if only is not None and (cid, mid) != only:
+                remaining.append((cid, mid))
+                continue
+            try:
+                bot.delete_message(cid, mid)
+            except Exception:
+                pass
+        state["msgs"] = remaining
+
     @bot.callback_query_handler(func=lambda c: (c.data or "").startswith("wtrh_"))
     def handle_wtr_handoff_choice(call):
         user_id = call.from_user.id
@@ -6435,6 +6522,7 @@ if SERVER_ID == "s4":
             return
         if action == "wtrh_no":
             pending_handoff.pop(user_id, None)
+            _drop_handoff_msgs(state)
             bot.answer_callback_query(call.id, "Not queued")
             send_temp_message(
                 chat_id,
@@ -6448,10 +6536,13 @@ if SERVER_ID == "s4":
         block = wtr_queue_block_reason(user_id, state["url"])
         if block:
             pending_handoff.pop(user_id, None)
+            _drop_handoff_msgs(state)
             bot.answer_callback_query(call.id, "Limit reached")
             send_temp_message(chat_id, f"❌ {block}\n\nSend /cap to view limits.", user_id)
             return
         state["step"] = "range"
+        # The offer has been answered: remove it, the range prompt replaces it.
+        _drop_handoff_msgs(state, only=(chat_id, call.message.message_id))
         markup = telebot.types.InlineKeyboardMarkup()
         markup.add(
             telebot.types.InlineKeyboardButton("📚 All chapters", callback_data=f"wtrr_all:{short}"),
@@ -6489,6 +6580,7 @@ if SERVER_ID == "s4":
             bot.answer_callback_query(call.id, "Expired")
             return
         if action == "wtrr_custom":
+            _drop_handoff_msgs(state, only=(chat_id, call.message.message_id))
             send_temp_message(
                 chat_id,
                 "↔️ Send the chapter range, e.g. 40-60 or 40 60",
@@ -6538,6 +6630,7 @@ if SERVER_ID == "s4":
         user_id = requester.id
         chat_id = message.chat.id
         pending_handoff.pop(user_id, None)
+        _drop_handoff_msgs(state)
         tid, err = queue_wtr_task(
             chat_id=chat_id,
             user_id=user_id,
@@ -7748,6 +7841,45 @@ if SERVER_ID == "s4":
    
 
 # ---------------------- CRAWLING WORKER ----------------------
+_RESTORE_RETRY_SQL = """
+    UPDATE tasks
+    SET status = COALESCE(retry_prev_status, 'done'),
+        error = retry_prev_error,
+        completed_at = COALESCE(retry_prev_completed_at, NOW()),
+        is_user_retry = FALSE,
+        retry_by = NULL,
+        retry_prev_status = NULL,
+        retry_prev_error = NULL,
+        retry_prev_completed_at = NULL
+    WHERE id = %s
+      AND status = %s
+      AND retry_prev_status IS NOT NULL
+"""
+
+
+def restore_retry_state(cur, task_id, from_status):
+    """Undo a /retry: put the task back to the state it had before the retry began."""
+    cur.execute(_RESTORE_RETRY_SQL, (task_id, from_status))
+    return cur.rowcount > 0
+
+
+def restore_cancelled_retry(task_id):
+    """A retry was cancelled while running: return the task to a retryable state."""
+    conn = get_db_connection()
+    if not conn:
+        return False
+    try:
+        with conn.cursor() as cur:
+            restored = restore_retry_state(cur, task_id, "cancelled")
+        conn.commit()
+        return restored
+    except Exception as error:
+        print(f"[RETRY RESTORE] task {task_id}: {error}")
+        return False
+    finally:
+        conn.close()
+
+
 def mark_failed(task_id, keep_retryable=False):
     conn = get_db_connection()
     if conn:
@@ -8774,7 +8906,9 @@ def crawl_task(task):
                 shutil.rmtree(temp_folder, ignore_errors=True)
                 return
 
-            # User /cancel — status already set by cancel handler.
+            # User /cancel — status already set by cancel handler. If this run was a
+            # /retry, hand the task back in its pre-retry (retryable) state.
+            restore_cancelled_retry(task_id)
             shutil.rmtree(temp_folder, ignore_errors=True)
             return
 
