@@ -13,6 +13,7 @@ import json
 import logging
 import math
 import re
+from html import unescape
 from typing import Any, Dict, List, Optional
 from urllib.parse import quote, urlparse
 
@@ -151,38 +152,68 @@ def _extract_json_array(flight: str, key: str = '"chapters":') -> List[Dict[str,
         return []
 
 
+def _object_around(flight: str, pos: int, window: int = 60000) -> Optional[Dict[str, Any]]:
+    """Return the innermost JSON object that encloses ``pos`` and parses cleanly."""
+    depth = 0
+    for k in range(pos, max(0, pos - window), -1):
+        ch = flight[k]
+        if ch == "}":
+            depth += 1
+        elif ch == "{":
+            if depth == 0:
+                raw = _json_balance(flight, k, "{", "}")
+                if raw:
+                    raw = raw.replace('"$undefined"', "null")
+                    try:
+                        obj = json.loads(raw)
+                    except json.JSONDecodeError:
+                        obj = None
+                    if isinstance(obj, dict):
+                        return obj
+                # enclosing object did not parse; keep walking outwards
+                continue
+            depth -= 1
+    return None
+
+
+_SERIES_KEYS = ("chapterCount", "description", "team", "coverImage")
+
+
 def _extract_object_with_slug(flight: str, slug: str) -> Optional[Dict[str, Any]]:
-    marker = f'"slug":"{slug}"'
-    idx = 0
-    while True:
-        i = flight.find(marker, idx)
-        if i < 0:
-            return None
-        start = None
-        depth = 0
-        for k in range(i, max(0, i - 8000), -1):
-            ch = flight[k]
-            if ch == "}":
-                depth += 1
-            elif ch == "{":
-                if depth == 0:
-                    start = k
-                    break
-                depth -= 1
-        if start is None:
-            idx = i + 1
+    """Find the series object for ``slug``.
+
+    The slug in the page URL is not always the value stored under ``"slug"`` (the
+    API also exposes ``urlSlug`` and titles with apostrophes / non-latin text can
+    be slugified differently), so match any of the slug-like keys, tolerate
+    whitespace, and fall back to the best object that looks like a series.
+    """
+    slug_l = slug.lower()
+    pattern = re.compile(
+        r'"(?:slug|urlSlug|url_slug)"\s*:\s*"' + re.escape(slug) + r'"', re.I
+    )
+    for m in pattern.finditer(flight):
+        obj = _object_around(flight, m.start())
+        if not obj:
             continue
-        raw = _json_balance(flight, start, "{", "}")
-        if raw:
-            raw = raw.replace('"$undefined"', "null")
-            try:
-                obj = json.loads(raw)
-            except json.JSONDecodeError:
-                obj = None
-            if isinstance(obj, dict) and obj.get("slug") == slug:
-                if any(k in obj for k in ("chapterCount", "description", "team", "coverImage")):
-                    return obj
-        idx = i + 1
+        if any(k in obj for k in _SERIES_KEYS):
+            return obj
+
+    # Fallback: any object that has chapterCount and a title (the series record),
+    # preferring one whose slug-like fields resemble the URL slug.
+    best: Optional[Dict[str, Any]] = None
+    for m in re.finditer(r'"chapterCount"\s*:', flight):
+        obj = _object_around(flight, m.start())
+        if not obj or not obj.get("title"):
+            continue
+        slugs = {
+            str(obj.get(k) or "").lower() for k in ("slug", "urlSlug", "url_slug")
+        }
+        if slug_l in slugs:
+            return obj
+        if best is None:
+            best = obj
+    return best
+
 
 def _series_kind(type_name: Optional[str]) -> str:
     t = (type_name or "").upper()
@@ -264,12 +295,19 @@ class NovelDexCrawler(LegacyCrawler):
         tags = [t.get("name") for t in (series.get("tags") or []) if t.get("name")]
         self.novel_tags = [*(genres or []), *(tags or [])]
 
-        chapter_count = int(series.get("chapterCount") or len(chapters) or 0)
-        total_pages = max(1, math.ceil(chapter_count / _CHAPTERS_PER_PAGE))
+        reported = series.get("chapterCount")
+        chapter_count = int(reported or len(chapters) or 0)
+        # If the site did not report a count, keep paging until a page adds nothing new.
+        total_pages = (
+            max(1, math.ceil(chapter_count / _CHAPTERS_PER_PAGE))
+            if reported
+            else 500
+        )
         seen = {c.get("id") for c in chapters if c.get("id")}
 
         for page in range(2, total_pages + 1):
             more = self._fetch_series_page(page)["chapters"]
+            added = 0
             for ch in more:
                 cid = ch.get("id")
                 if cid and cid in seen:
@@ -277,6 +315,9 @@ class NovelDexCrawler(LegacyCrawler):
                 if cid:
                     seen.add(cid)
                 chapters.append(ch)
+                added += 1
+            if not added and not reported:
+                break
 
         chapters.sort(key=lambda c: (c.get("number") is None, c.get("number") or 0))
 
@@ -399,8 +440,36 @@ class NovelDexCrawler(LegacyCrawler):
         series = _extract_object_with_slug(flight, slug) if slug else None
         chapters = _extract_json_array(flight, '"chapters":')
         if page == 1 and not series:
-            raise Exception(f"Could not parse series metadata from {url}")
+            series = self._series_from_html(html)
+            if not series and not chapters:
+                raise Exception(f"Could not parse series metadata from {url}")
+            logger.warning("NovelDex: series object not found in flight, using HTML meta")
         return {"series": series or {}, "chapters": chapters}
+
+    @staticmethod
+    def _series_from_html(html: str) -> Dict[str, Any]:
+        """Last-resort metadata from <meta> tags when the flight object is missing."""
+
+        def meta(prop: str) -> str:
+            m = re.search(
+                rf'<meta[^>]+property=["\']{prop}["\'][^>]+content=["\']([^"\']*)["\']',
+                html,
+                re.I,
+            ) or re.search(
+                rf'<meta[^>]+content=["\']([^"\']*)["\'][^>]+property=["\']{prop}["\']',
+                html,
+                re.I,
+            )
+            return unescape(m.group(1)).strip() if m else ""
+
+        title = meta("og:title")
+        if not title:
+            return {}
+        return {
+            "title": title,
+            "description": meta("og:description"),
+            "coverImage": meta("og:image"),
+        }
 
     def _parse_xor(self, flight: str) -> Optional[Dict[str, Any]]:
         m = re.search(
