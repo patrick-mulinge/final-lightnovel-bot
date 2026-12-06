@@ -228,7 +228,28 @@ class Crawler(ABC):
             os.utime(output_file)
             return
 
-        img = self.scraper.get_image(url)
+        # Images get one retry only (2 attempts total, IMAGE_MAX_ATTEMPTS): a missing
+        # image can be recovered with /retry, and 5 attempts x 120 s back-offs on a
+        # rate-limited host stalls a whole job. Chapters keep the normal retries.
+        img_scraper = None
+        try:
+            img_scraper = ctx.scraper.open(
+                getattr(self.scraper, "origin", None) or self.base_url[0],
+                parser=self.scraper.parser,
+                rate_limit=self.request_rate_limit,
+                attempts=max(1, int(os.environ.get("IMAGE_MAX_ATTEMPTS", "2"))),
+            )
+            img_scraper.check_response = self.check_response
+        except Exception:
+            img_scraper = None
+        try:
+            img = (img_scraper or self.scraper).get_image(url)
+        finally:
+            if img_scraper is not None:
+                try:
+                    img_scraper.close()
+                except Exception:
+                    pass
         if img.mode not in ("L", "RGB", "YCbCr", "RGBX"):
             if img.mode == "RGBa":
                 img = img.convert("RGBA").convert("RGB")
