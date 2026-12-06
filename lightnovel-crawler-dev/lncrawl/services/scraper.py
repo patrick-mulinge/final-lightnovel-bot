@@ -182,10 +182,14 @@ class ScraperService:
         raise_for_status: bool = True,
         timeout: Optional[float] = None,
         probe: bool = False,
+        attempts: Optional[int] = None,
     ) -> "ScraperConfig":
         from scraper import PacingPolicy, ScraperConfig
 
         settings = self._crawl_settings()
+        if attempts is not None:
+            # Per-session cap (used for images); everything else stays as configured.
+            settings["max_attempts"] = max(1, int(attempts))
         settings["raise_for_status"] = raise_for_status
         if parser:
             settings["parser"] = parser
@@ -271,6 +275,7 @@ class ScraperService:
         warmup: bool = True,
         raise_for_status: bool = True,
         timeout: Optional[float] = None,
+        attempts: Optional[int] = None,
     ) -> "Scraper":
         """A scraper for crawl traffic against *origin*, sharing the process state.
 
@@ -292,6 +297,7 @@ class ScraperService:
                 warmup=warmup,
                 raise_for_status=raise_for_status,
                 timeout=timeout,
+                attempts=attempts,
             ),
         )
 
