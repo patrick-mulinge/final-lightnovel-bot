@@ -1557,10 +1557,41 @@ def _crawl_v4_with_progress_impl(
     if cancel_event.is_set():
         raise Exception("Cancelled")
 
+    # Image guard. Every chapter has its own image id even when the picture is
+    # the same (e.g. one imgur banner in 96 chapters), and each failed download
+    # retries ~5x with 120 s back-offs. If the host is rate limiting us, that is
+    # ~8 minutes PER image id and the job stalls for hours. So: remember URLs that
+    # already failed and stop hitting a host after a few failures.
+    _img_lock = threading.Lock()
+    _img_bad_urls = set()
+    _img_host_fails = {}
+    _img_host_limit = max(1, int(os.environ.get("IMAGE_HOST_FAIL_LIMIT", "3")))
+
+    def _guarded_fetch_image(user_id, image_id, custom=None):
+        try:
+            _url = ctx.images.get(image_id).url
+            _host = (urllib.parse.urlsplit(_url).hostname or "").lower()
+        except Exception:
+            _url, _host = None, ""
+        with _img_lock:
+            if _url and _url in _img_bad_urls:
+                raise Exception(f"image skipped (same URL already failed): {_url}")
+            if _host and _img_host_fails.get(_host, 0) >= _img_host_limit:
+                raise Exception(f"image skipped (host {_host} keeps failing)")
+        try:
+            return ctx.crawler.fetch_image(user_id, image_id, custom=custom)
+        except Exception:
+            with _img_lock:
+                if _url:
+                    _img_bad_urls.add(_url)
+                if _host:
+                    _img_host_fails[_host] = _img_host_fails.get(_host, 0) + 1
+            raise
+
     # Images are fetched only for chapters that actually downloaded.
     image_futures = {
         crawler.taskman.submit_task(
-            ctx.crawler.fetch_image,
+            _guarded_fetch_image,
             user.id,
             image_id,
             custom=crawler,
@@ -9376,10 +9407,25 @@ def cleanup_expired_retry_cache():
             try:
                 ctx, _ = _v4()
                 from lncrawl.dao.novel import Novel
+                from sqlalchemy import text as sa_text
 
                 with ctx.db.session() as session:
                     novel = session.get(Novel, task['cache_novel_id'])
                     if novel:
+                        # SQLite does not enforce ON DELETE CASCADE (foreign_keys
+                        # pragma is off), so delete the children explicitly.
+                        # Leftover chapter_images rows keep their md5 ids and make
+                        # the next download of the same novel fail with
+                        # "UNIQUE constraint failed: chapter_images.id".
+                        _nid = task['cache_novel_id']
+                        for _table in ("chapter_images", "chapters", "volumes", "artifacts"):
+                            try:
+                                session.exec(
+                                    sa_text(f"DELETE FROM {_table} WHERE novel_id = :nid"),
+                                    params={"nid": _nid},
+                                )
+                            except Exception as _e:
+                                print(f"[RETRY CACHE CLEANUP] {_table} delete skipped: {_e}")
                         session.delete(novel)
                         session.commit()
                 shutil.rmtree(ctx.files.resolve(f"novels/{task['cache_novel_id']}"), ignore_errors=True)
