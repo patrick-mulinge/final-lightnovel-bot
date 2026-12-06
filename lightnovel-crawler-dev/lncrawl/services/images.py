@@ -79,6 +79,25 @@ class ChapterImageService:
             to_insert = wk - ek
             to_delete = ek - wk
 
+            # Image ids are md5([chapter.url, image_url]), so they are the same on
+            # every run. If this chapter's row was re-created (new chapter id after a
+            # failed/partial run) the old image rows still exist under the OLD
+            # chapter id; inserting them again raises
+            # "UNIQUE constraint failed: chapter_images.id" and the whole chapter
+            # is skipped as "missing". Re-attach those rows instead of inserting.
+            if to_insert:
+                orphans = sess.exec(
+                    sq.select(ChapterImage).where(
+                        sq.col(ChapterImage.id).in_(list(to_insert))
+                    )
+                ).all()
+                for img in orphans:
+                    img.chapter_id = chapter.id
+                    img.novel_id = chapter.novel_id
+                    img.url = images[img.id]
+                    sess.add(img)
+                to_insert = to_insert - {img.id for img in orphans}
+
             if to_insert:
                 crawler_version = chapter.extra.get("crawler_version")
                 sess.exec(
