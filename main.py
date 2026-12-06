@@ -722,6 +722,8 @@ def setup_site_management_tables():
                     updated_at TIMESTAMP NOT NULL DEFAULT NOW()
                 );
             """)
+            # /limitsite: when TRUE a user can only have ONE running task from this site at a time.
+            cur.execute("ALTER TABLE site_rules ADD COLUMN IF NOT EXISTS limit_one_per_user BOOLEAN NOT NULL DEFAULT FALSE;")
             cur.execute("""
                 CREATE TABLE IF NOT EXISTS source_directory (
                     domain TEXT PRIMARY KEY,
@@ -1013,6 +1015,72 @@ def url_matches_domain(url: str, domain: str) -> bool:
     host = get_url_host(url)
     domain = normalize_site_domain(domain)
     return bool(host and domain and (host == domain or host.endswith("." + domain)))
+
+
+def _sql_task_host(alias: str) -> str:
+    """SQL expression: the lower-case host of <alias>.url without a leading 'www.'."""
+    return (
+        r"regexp_replace(lower(substring(" + alias + r".url from '^[A-Za-z][A-Za-z0-9+.-]*://([^/:?#]+)')), '^www\.', '')"
+    )
+
+
+def _sql_host_matches_domain(alias: str) -> str:
+    host = _sql_task_host(alias)
+    return f"({host} = sr.domain OR right({host}, length(sr.domain) + 1) = '.' || sr.domain)"
+
+
+def limited_site_block_sql(task_alias: str) -> str:
+    """AND-clause for the worker pick queries (/limitsite).
+
+    Hides a candidate task while the SAME user already has a task in status
+    'running' on the same limited site. Other users, other sites and sites that
+    are not limited are never affected.
+    """
+    return f"""
+        AND NOT EXISTS (
+            SELECT 1
+            FROM site_rules AS sr
+            JOIN tasks AS run_t
+              ON run_t.user_id = {task_alias}.user_id
+             AND run_t.status = 'running'
+             AND run_t.id <> {task_alias}.id
+            WHERE sr.limit_one_per_user = TRUE
+              AND {_sql_host_matches_domain(task_alias)}
+              AND {_sql_host_matches_domain("run_t")}
+        )
+    """
+
+
+def find_limited_site(url: str):
+    """Domain (from /limitsite) that covers this url, or None."""
+    conn = get_db_connection()
+    if not conn:
+        return None
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT domain FROM site_rules WHERE limit_one_per_user = TRUE;")
+            matches = [row["domain"] for row in cur.fetchall() if url_matches_domain(url, row["domain"])]
+            return max(matches, key=len) if matches else None
+    except Exception as error:
+        print(f"[SITE RULE ERROR] limit lookup: {error}")
+        return None
+    finally:
+        conn.close()
+
+
+def user_has_running_task_on_site(user_id: int, domain: str) -> bool:
+    conn = get_db_connection()
+    if not conn:
+        return False
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT url FROM tasks WHERE user_id = %s AND status = 'running';", (user_id,))
+            return any(url_matches_domain(row["url"], domain) for row in cur.fetchall())
+    except Exception as error:
+        print(f"[SITE RULE ERROR] running-task lookup: {error}")
+        return False
+    finally:
+        conn.close()
 
 
 def find_banned_site(url: str):
@@ -4723,7 +4791,8 @@ if SERVER_ID == "s4":
             "Use /queue to view pending and running downloads.\n"
             "Use /tasks to check bot downloads for the past 24 hours.\n"
             "Use /sources to see supported websites.\n"
-            "Use /webtoepub for tutorials to download from unsupported websites or websites that are failing.\n\n",
+            "Use /webtoepub for tutorials to download from unsupported websites or websites that are failing.\n\n"
+            "📢 Please join our main groups here @novelFinder and view our mini novel repository here @patiorjunrick1\n\n",
             message.from_user.id
         )
 
@@ -4995,6 +5064,86 @@ if SERVER_ID == "s4":
         finally:
             conn.close()
 
+    @bot.message_handler(commands=['limitsite'])
+    def limitsite(message):
+        if not _require_site_admin(message):
+            return
+        parts = (message.text or "").split()
+        if len(parts) > 1 and parts[1].lower() == "list":
+            conn = get_db_connection()
+            if not conn:
+                send_temp_message(message.chat.id, "Database error.", message.from_user.id)
+                return
+            try:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT domain FROM site_rules WHERE limit_one_per_user = TRUE ORDER BY domain;")
+                    rows = cur.fetchall()
+            finally:
+                conn.close()
+            if not rows:
+                send_temp_message(message.chat.id, "No websites are limited. Use /limitsite domain to add one.", message.from_user.id)
+            else:
+                listing = "\n".join(f"• {row['domain']}" for row in rows)
+                send_temp_message(
+                    message.chat.id,
+                    "Limited websites (one running task per user):\n" + listing,
+                    message.from_user.id,
+                )
+            return
+        if _ask_admin_args(message, "Which slow website should be limited to one running task per user? Send the domain, for example novel543.com (or /limitsite list to see the current ones)"):
+            return
+        domain, _ = _site_command_parts(message, "/limitsite domain")
+        if not domain:
+            return
+        conn = get_db_connection()
+        if not conn:
+            send_temp_message(message.chat.id, "Database error.", message.from_user.id)
+            return
+        try:
+            with conn.cursor() as cur:
+                cur.execute("""
+                    INSERT INTO site_rules (domain, limit_one_per_user, updated_by)
+                    VALUES (%s, TRUE, %s)
+                    ON CONFLICT (domain) DO UPDATE SET
+                        limit_one_per_user = TRUE,
+                        updated_by = EXCLUDED.updated_by,
+                        updated_at = NOW();
+                """, (domain, message.from_user.id))
+                conn.commit()
+            send_temp_message(
+                message.chat.id,
+                f"Limited {domain}: a user's next {domain} task now waits until their running {domain} task finishes. "
+                "Other users and other websites are not affected.",
+                message.from_user.id,
+            )
+        finally:
+            conn.close()
+
+    @bot.message_handler(commands=['unlimitsite'])
+    def unlimitsite(message):
+        if not _require_site_admin(message):
+            return
+        if _ask_admin_args(message, "Which website should no longer be limited? Send the domain."):
+            return
+        domain, _ = _site_command_parts(message, "/unlimitsite domain")
+        if not domain:
+            return
+        conn = get_db_connection()
+        if not conn:
+            send_temp_message(message.chat.id, "Database error.", message.from_user.id)
+            return
+        try:
+            with conn.cursor() as cur:
+                cur.execute("""
+                    UPDATE site_rules
+                    SET limit_one_per_user = FALSE, updated_by = %s, updated_at = NOW()
+                    WHERE domain = %s;
+                """, (message.from_user.id, domain))
+                conn.commit()
+            send_temp_message(message.chat.id, f"{domain} is no longer limited.", message.from_user.id)
+        finally:
+            conn.close()
+
     def _split_overview():
         lines = ["✂️ Split size = chapters per converted file (EPUB and Text are never split)\n"]
         for fmt in SPLITTABLE_FORMATS:
@@ -5179,8 +5328,12 @@ if SERVER_ID == "s4":
                 text += f" {note}"
             text += "\n"
         text += (
-            "\nMore sources here: https://github.com/dipu-bd/lightnovel-crawler but not all may work.\n"
-            "To ask for more sources to be added, or to report broken sources, create an issue here: https://github.com/dipu-bd/lightnovel-crawler/issues/new/choose"
+            "\nMore sources here:\n"
+            "https://t.me/novelsFinder/79899\n"
+            "And here https://t.me/patiorjunrick1/73163 but not all may work.\n"
+            "To ask for more sources to be added, or to report broken sources, create an issue here:\n"
+            "https://github.com/patrick-mulinge/final-lightnovel-bot/issues/new\n"
+            "Or here https://github.com/dipu-bd/lightnovel-crawler/issues/new/choose"
         )
         send_long_temp_message(message.chat.id, text, message.from_user.id)
     def cancel_selected_tasks(user_id, chat_id, task_ids):
@@ -6947,11 +7100,20 @@ if SERVER_ID == "s4":
                 f"within the next 24 hours."
             )
 
+        site_wait_note = ""
+        limited_domain = find_limited_site(url)
+        if limited_domain and user_has_running_task_on_site(user_id, limited_domain):
+            site_wait_note = (
+                f"\n\n⏳ You already have a {limited_domain} download running. "
+                f"{limited_domain} is a slow site, so this task will start after it finishes."
+            )
+
         send_temp_message(
             chat_id,
             "✅ Download task has been queued and will be processed shortly.\n"
             f"📦 Format: {output_format_label(output_format)}"
-            f"{limit_note}\n\n"
+            f"{limit_note}"
+            f"{site_wait_note}\n\n"
             "Send /download to create a new task.",
             user_id,
         )
@@ -8010,6 +8172,9 @@ def _start_task_loop():
     return generation
 
 
+LIMITSITE_PICK_LOCK_KEY = 7430543  # arbitrary constant for pg_advisory_xact_lock in the worker pick
+
+
 def process_tasks_loop(generation):
     while True:
         if generation != _task_loop_generation:
@@ -8031,19 +8196,25 @@ def process_tasks_loop(generation):
             with conn.cursor(cursor_factory=RealDictCursor) as cur:
                 task = None
 
+                # Serialise the "pick + mark running" step across all workers, so two
+                # workers cannot both pick the same user's task on a /limitsite site
+                # before either one has been marked as running. Released on commit.
+                cur.execute("SELECT pg_advisory_xact_lock(%s)", (LIMITSITE_PICK_LOCK_KEY,))
+
                 if SERVER_ID == "s4":
                     # 1️⃣ s4 tries to pick a failed task from other servers first
-                    cur.execute("""
-                        SELECT *
-                        FROM tasks
-                        WHERE status='failed'
-                          AND retry_count < 2
-                          AND crawler_version= %s
-                          AND NOT is_user_retry
-                          AND (server_id IS NULL OR server_id != %s)
-                        ORDER BY id ASC
+                    cur.execute(f"""
+                        SELECT t.*
+                        FROM tasks AS t
+                        WHERE t.status='failed'
+                          AND t.retry_count < 2
+                          AND t.crawler_version= %s
+                          AND NOT t.is_user_retry
+                          AND (t.server_id IS NULL OR t.server_id != %s)
+                          {limited_site_block_sql("t")}
+                        ORDER BY t.id ASC
                         LIMIT 1
-                        FOR UPDATE SKIP LOCKED
+                        FOR UPDATE OF t SKIP LOCKED
                     """, (ALLOWED_CRAWLER, SERVER_ID))
 
                     task = cur.fetchone()
@@ -8059,13 +8230,14 @@ def process_tasks_loop(generation):
                         )
                 # 2️⃣ If no failed tasks (or not s2), pick a normal pending task
                 if not task:
-                    cur.execute("""
+                    cur.execute(f"""
                         SELECT t.*
                         FROM tasks AS t
                         WHERE t.status = 'pending'
                           AND t.crawler_version = %s
                           AND (NOT t.is_user_retry OR t.retry_server_id = %s)
                           AND (t.is_user_retry OR t.server_id IS NULL OR t.server_id != %s)
+                          {limited_site_block_sql("t")}
                         ORDER BY
                             CASE WHEN t.is_user_retry THEN 0 ELSE 1 END,
                             CASE
