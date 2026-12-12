@@ -336,7 +336,13 @@ class WebnovelCrawler(SoupTemplate):
         return {int(k): (v[0], v[1]) for k, v in data.items()}
 
     def _catalog_from_browser(self, novel: Novel, _page: PageSoup) -> None:
-        rows = self._browser_harvest(self.absolute_url(novel.url))
+        # WebNovel renders the chapter list on its dedicated catalogue route.
+        # The info page only contains the chapter-count link and may not mount
+        # the virtualized list at all.
+        catalog_url = (
+            f"{self.scraper.origin}book/{novel.novel_id}/catalog"
+        )
+        rows = self._browser_harvest(catalog_url)
         if not rows:
             raise LNException("browser found no chapter rows")
 
