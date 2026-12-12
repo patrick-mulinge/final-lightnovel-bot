@@ -90,7 +90,10 @@ COPY main.py .
 COPY lncrawl-docker-config.json /app/lncrawl-docker-config.json
 ENV LNCRAWL_CONFIG=/app/lncrawl-docker-config.json
 ENV MOZ_HEADLESS=1
+ENV LNCRAWL_DATA_PATH=/app/lncrawl-data
+ENV DATABASE_URL=sqlite:////app/lncrawl-data/sqlite.db
 
-RUN mkdir -p /app/novels
+RUN mkdir -p /app/novels /app/lncrawl-data && \
+    chmod 777 /app/lncrawl-data
 
 CMD ["python", "main.py"]
