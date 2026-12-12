@@ -7,8 +7,8 @@
     "max_attempts": 5,
     "max_rotations": 2,
     "max_sessions_per_exit": 2,
-    "enable_proxy": true,
-    "allow_fallback_on_proxy_miss": true,
+    "enable_proxy": false,
+    "allow_fallback_on_proxy_miss": false,
     "use_archive": false
   }
 }
