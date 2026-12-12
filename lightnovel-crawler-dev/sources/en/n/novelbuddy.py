@@ -47,6 +47,13 @@ class NovelbuddyCrawler(SoupTemplate):
         self.title_data["id"] = title_id
         return self.scraper.get_soup(self.build_novel_url(novel))
 
+    def parse_chapter_body(self, soup: PageSoup, chapter: Any) -> None:
+        for element in soup.select("a, button, nav"):
+            label = element.get_text(" ", strip=True).casefold()
+            if label in {"previous", "next", "translate to"} or label.startswith("translate to "):
+                element.decompose()
+        chapter.body = self.cleaner.extract_contents(soup)
+
     def parse_title(self, soup: PageSoup, novel: Novel) -> None:
         novel.title = self.title_data.get("name") or ""
 

@@ -142,7 +142,7 @@ class NovelCeoCrawler(LegacyCrawler):
 
     def download_chapter_body(self, chapter):
         soup = self.get_soup(chapter.url)
-        content = soup.select_one("#chr-content, #chapter-content")
+        content = soup.select_one("#chr-content, #chapter-content, .chr-c")
         if not content:
             title = soup.select_one("title")
             logger.warning(
