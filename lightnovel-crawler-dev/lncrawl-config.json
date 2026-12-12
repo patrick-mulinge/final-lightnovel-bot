@@ -1,0 +1,79 @@
+{
+  "app": {
+    "admin_email": "admin",
+    "admin_password": "admin",
+    "github_token": "",
+    "openai_api_key": ""
+  },
+  "calibre": {
+    "api_enabled": false,
+    "api_fallback_to_local": true,
+    "api_url": "http://localhost:8182",
+    "command": "ebook-convert"
+  },
+  "crawler": {
+    "allow_fallback_on_proxy_miss": true,
+    "archive_max_age": 0.0,
+    "browser_driver": "auto",
+    "browser_mode": "auto",
+    "can_use_browser": true,
+    "disk_size_limit_mb": 0,
+    "enable_proxy": true,
+    "generic_fallback": false,
+    "ignore_images": false,
+    "impersonate": "",
+    "max_attempts": 5,
+    "max_rotations": 2,
+    "max_sessions_per_exit": 2,
+    "proxy_urls": "",
+    "proxies": [],
+    "runner_concurrency": 5,
+    "runner_cooldown": 1,
+    "runner_reset_interval": 14400,
+    "cleaner_cooldown": 1800,
+    "solve_timeout": 90.0,
+    "use_archive": false
+  },
+  "database": {
+    "connect_timeout": 10,
+    "pool_recycle": 3600,
+    "pool_size": 10,
+    "pool_timeout": 30,
+    "url": "sqlite:///C:/Users/User/AppData/Roaming/LNCrawl/sqlite.db"
+  },
+  "lsp": {
+    "enabled": false,
+    "host": "127.0.0.1",
+    "idle_timeout": 1800,
+    "max_sessions": 3,
+    "port": 0
+  },
+  "mail": {
+    "imap_enabled": false,
+    "imap_folder": "INBOX",
+    "imap_password": "",
+    "imap_port": 1143,
+    "imap_server": "localhost",
+    "imap_starttls": true,
+    "imap_username": "",
+    "smtp_enabled": false,
+    "smtp_password": "",
+    "smtp_port": 1025,
+    "smtp_sender": "",
+    "smtp_server": "localhost",
+    "smtp_starttls": true,
+    "smtp_username": ""
+  },
+  "server": {
+    "base_url": "http://localhost:8181",
+    "enable_browse_route": false,
+    "session_max_lifetime_minutes": 43200,
+    "token_algorithm": "HS256",
+    "token_expiry_minutes": 10080,
+    "token_secret": "84a79a37-b4db-403b-95b6-052821450492"
+  },
+  "translator": {
+    "enabled": true,
+    "request_timeout": 900
+  }
+}

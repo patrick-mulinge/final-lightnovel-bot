@@ -19,9 +19,16 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
         libxml2-dev \
         libxslt1-dev \
         libgtk-3-0 \
+        libatk1.0-0 \
+        libdbus-1-3 \
         libdbus-glib-1-2 \
         libasound2 \
+        libgbm1 \
+        libnss3 \
         libx11-xcb1 \
+        libxcomposite1 \
+        libxdamage1 \
+        libxrandr2 \
         libxtst6 \
         libxt6 \
         libpci3 \
@@ -77,6 +84,12 @@ RUN --mount=type=cache,target=/root/.cache/pip \
 
 # Keep main.py last so normal bot-code changes rebuild only the final layer.
 COPY main.py .
+
+# Container browser settings: use the Firefox already installed above in
+# headless mode so automatic JavaScript challenges can finish without a GUI.
+COPY lncrawl-docker-config.json /app/lncrawl-docker-config.json
+ENV LNCRAWL_CONFIG=/app/lncrawl-docker-config.json
+ENV MOZ_HEADLESS=1
 
 RUN mkdir -p /app/novels
 
