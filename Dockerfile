@@ -96,4 +96,7 @@ ENV DATABASE_URL=sqlite:////app/lncrawl-data/sqlite.db
 RUN mkdir -p /app/novels /app/lncrawl-data && \
     chmod 777 /app/lncrawl-data
 
+# Keep LNCrawl's SQLite metadata outside the image layer.
+VOLUME ["/app/lncrawl-data"]
+
 CMD ["python", "main.py"]
