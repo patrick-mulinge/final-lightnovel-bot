@@ -287,6 +287,10 @@ PENDING_UPLOAD_DIR = "./pending_epub_uploads"
 PROGRESS_UPDATE_INTERVAL = 10  # seconds (raised to reduce Telegram rate-limit risk)
 PREVIEW_RETRY_SERVER = "s4"
 USER_RETRY_WINDOW_HOURS = 20
+# When a v4 download finishes with missing chapters, retry just those chapters ONCE,
+# right away, in the same run (the worker does not pick another task first), and only
+# then send the file. AUTO_RETRY_MISSING=0 in the environment turns this off.
+AUTO_RETRY_MISSING = os.environ.get("AUTO_RETRY_MISSING", "1").strip().lower() not in ("0", "false", "no", "off")
 USER_RETRY_SLOT_LIMIT = 3
 # Max concurrent *live* progress edits a single user may receive.
 # Users with more than this many running tasks get a one-shot notice instead.
@@ -450,6 +454,9 @@ def setup_tasks_table():
             cur.execute("ALTER TABLE tasks ADD COLUMN IF NOT EXISTS progress_elapsed REAL;")
             cur.execute("ALTER TABLE tasks ADD COLUMN IF NOT EXISTS progress_remaining REAL;")
             cur.execute("ALTER TABLE tasks ADD COLUMN IF NOT EXISTS progress_speed REAL;")
+            # Admin queue control: /start <id> (next in line), /pause|/stop <id> (hold ~2 min)
+            cur.execute("ALTER TABLE tasks ADD COLUMN IF NOT EXISTS force_start BOOLEAN NOT NULL DEFAULT FALSE;")
+            cur.execute("ALTER TABLE tasks ADD COLUMN IF NOT EXISTS hold_until TIMESTAMP;")
             cur.execute("""
                 CREATE TABLE IF NOT EXISTS user_retry_slots (
                     user_id BIGINT NOT NULL,
@@ -611,6 +618,124 @@ def setup_server_table():
         print(f"[DB SETUP ERROR] {e}")
     finally:
         conn.close()
+
+# ---------------------- PER-USER SETTINGS (/settings) ----------------------
+# One row per (user, key). Only the user who set a value is affected by it.
+USER_SETTING_DEFAULTS = {
+    "format": "ask",        # ask | epub | txt   -> skip the format question
+    "range": "ask",         # ask | all          -> skip the chapter-range question
+    "images_sites": "[]",   # JSON list of domains to skip chapter images on (like /ignoreimages)
+    "progress": "live",     # live | off         -> live progress message while downloading
+}
+USER_IMAGE_SITES_MAX = 30
+
+
+def setup_user_settings_table():
+    conn = get_db_connection()
+    if not conn:
+        return
+    try:
+        with conn.cursor() as cur:
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS user_settings (
+                    user_id BIGINT NOT NULL,
+                    key TEXT NOT NULL,
+                    value TEXT NOT NULL,
+                    updated_at TIMESTAMP NOT NULL DEFAULT NOW(),
+                    PRIMARY KEY (user_id, key)
+                );
+            """)
+            conn.commit()
+            print("[DB] user_settings table ready")
+    except Exception as error:
+        print(f"[DB SETUP ERROR] user_settings: {error}")
+    finally:
+        conn.close()
+
+
+def get_user_settings(user_id):
+    """All of this user's settings (defaults filled in). Never raises."""
+    settings = dict(USER_SETTING_DEFAULTS)
+    if not user_id:
+        return settings
+    conn = get_db_connection()
+    if not conn:
+        return settings
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT key, value FROM user_settings WHERE user_id=%s", (int(user_id),))
+            for row in cur.fetchall():
+                if row["key"] in USER_SETTING_DEFAULTS:
+                    settings[row["key"]] = row["value"]
+    except Exception as error:
+        print(f"[USER SETTINGS] read failed for {user_id}: {error}")
+    finally:
+        conn.close()
+    return settings
+
+
+def get_user_setting(user_id, key, default=None):
+    value = get_user_settings(user_id).get(key)
+    return default if value is None else value
+
+
+def set_user_setting(user_id, key, value):
+    if key not in USER_SETTING_DEFAULTS:
+        return False
+    conn = get_db_connection()
+    if not conn:
+        return False
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO user_settings (user_id, key, value)
+                VALUES (%s, %s, %s)
+                ON CONFLICT (user_id, key)
+                DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()
+                """,
+                (int(user_id), key, str(value)),
+            )
+        conn.commit()
+        return True
+    except Exception as error:
+        print(f"[USER SETTINGS] write failed for {user_id}: {error}")
+        return False
+    finally:
+        conn.close()
+
+
+def reset_user_settings(user_id):
+    conn = get_db_connection()
+    if not conn:
+        return False
+    try:
+        with conn.cursor() as cur:
+            cur.execute("DELETE FROM user_settings WHERE user_id=%s", (int(user_id),))
+        conn.commit()
+        return True
+    except Exception as error:
+        print(f"[USER SETTINGS] reset failed for {user_id}: {error}")
+        return False
+    finally:
+        conn.close()
+
+
+def parse_image_sites(raw):
+    try:
+        data = json.loads(raw or "[]")
+        return [str(d) for d in data if str(d).strip()] if isinstance(data, list) else []
+    except Exception:
+        return []
+
+
+def user_ignores_chapter_images(user_id, url):
+    """True if THIS user listed this url's website in /settings to skip chapter images (like /ignoreimages)."""
+    if not user_id:
+        return False
+    settings = get_user_settings(user_id)
+    return any(url_matches_domain(url, d) for d in parse_image_sites(settings.get("images_sites")))
+
 
 def setup_user_controls_table():
     conn = get_db_connection()
@@ -851,6 +976,7 @@ if conn:
     setup_search_table()
     setup_server_table()
     setup_user_controls_table()
+    setup_user_settings_table()
     setup_pending_uploads_table()
     setup_site_management_tables()
     setup_cross_bot_tables()
@@ -1037,7 +1163,7 @@ def limited_site_block_sql(task_alias: str) -> str:
     are not limited are never affected.
     """
     return f"""
-        AND NOT EXISTS (
+        AND (COALESCE({task_alias}.force_start, FALSE) OR NOT EXISTS (
             SELECT 1
             FROM site_rules AS sr
             JOIN tasks AS run_t
@@ -1047,7 +1173,14 @@ def limited_site_block_sql(task_alias: str) -> str:
             WHERE sr.limit_one_per_user = TRUE
               AND {_sql_host_matches_domain(task_alias)}
               AND {_sql_host_matches_domain("run_t")}
-        )
+        ))
+    """
+
+
+def task_hold_guard_sql(task_alias: str) -> str:
+    """AND-clause for the worker pick queries: skip tasks an admin put on hold (/pause, /stop)."""
+    return f"""
+        AND ({task_alias}.hold_until IS NULL OR {task_alias}.hold_until <= NOW())
     """
 
 
@@ -1395,6 +1528,23 @@ def forward_to_groups_sequentially(from_chat_id, message_id, groups, delay=5):
             time.sleep(delay)
     threading.Thread(target=_forward, daemon=True).start()
 
+def parse_chapter_range_text(text):
+    """Turn what a user typed into (start, end), or None if there is no number at all.
+
+    The range is the FIRST and SECOND number found; whatever separates them
+    (space, dash, comma, 'to', 'and', any letter or symbol) and anything after the
+    second number is ignored. '345-565', '345 565', '345 and 565', '345t565' and
+    '3536y4552 74637' (-> 3536..4552) all work. A single number means just that
+    chapter (same as 'N N'). Digits stay together, so '345565' is one number.
+    """
+    numbers = re.findall(r"\d+", text or "")
+    if not numbers:
+        return None
+    start = int(numbers[0])
+    end = int(numbers[1]) if len(numbers) > 1 else start
+    return start, end
+
+
 def ask_v4_range(chat_id, user_id):
     markup = telebot.types.InlineKeyboardMarkup()
     markup.add(
@@ -1413,7 +1563,7 @@ def ask_v4_range(chat_id, user_id):
         "Select chapter range:\n\n"
         "📚 All chapters → download the full novel\n"
         "↔️ Custom range → choose a start and end chapter\n\n"
-        "Example custom range: 40-60 or 40 60",
+        "Example custom range: 40-60 or 40 60. One number (like 345) downloads just that chapter.",
         reply_markup=markup,
     )
     pending_prompts[user_id] = sent
@@ -1471,6 +1621,98 @@ def _resolve_chapter_ids_v4(novel, chapter_range: str):
     # A request such as 1-5000 for a 100-chapter novel becomes 1-100.
     return all_ids[start - 1:end]
 
+# ---------------------- MERGED .txt (whole novel in ONE text file) ----------------------
+_TXT_BLOCK_TAGS = ("p", "div", "h1", "h2", "h3", "h4", "h5", "h6", "li", "blockquote", "tr", "pre")
+_TXT_RULE = "=" * 36
+
+
+def html_to_text_paragraphs(raw):
+    """Chapter HTML -> list of clean paragraphs.
+
+    Paragraph breaks come from block tags (<p>, <div>, <br>, headings...), NOT from
+    inline tags, so <i>/<b>/<a> in the middle of a sentence no longer split it.
+    """
+    from bs4 import BeautifulSoup
+    raw = raw or ""
+    try:
+        soup = BeautifulSoup(raw, "lxml")
+    except Exception:
+        soup = BeautifulSoup(raw, "html.parser")
+    for tag in soup(["script", "style"]):
+        tag.decompose()
+    for br in soup.find_all("br"):
+        br.replace_with("\n")
+    for hr in soup.find_all("hr"):
+        hr.replace_with("\n\n* * *\n\n")
+    for tag in soup.find_all(_TXT_BLOCK_TAGS):
+        tag.insert_before("\n")
+        tag.insert_after("\n")
+    text = soup.get_text()
+    text = text.replace("\u00a0", " ").replace("\u200b", "").replace("\r", "")
+    paragraphs = []
+    for line in text.split("\n"):
+        line = re.sub(r"[ \t]+", " ", line).strip()
+        if line:
+            paragraphs.append(line)
+    return paragraphs
+
+
+def _txt_same_title(a, b):
+    norm = lambda v: re.sub(r"\W+", "", (v or "").lower())
+    return bool(norm(a)) and norm(a) == norm(b)
+
+
+def build_merged_text_file(ctx, novel, chapter_ids, out_path, cancel_event=None):
+    """Write the whole novel as ONE plain .txt (UTF-8) for readers that cannot open a zip.
+
+    Layout: title, author, synopsis, contents list, then every chapter in order. Each
+    chapter starts after a few blank lines with a ruled heading; paragraphs are
+    separated by one blank line. Only chapters in `chapter_ids` (the requested range)
+    that were actually downloaded are included. Returns the number of chapters written.
+    """
+    wanted = set(chapter_ids)
+    entries = []  # (title, [paragraphs])
+    for volume in ctx.volumes.list(novel.id, language=None):
+        for chapter in ctx.chapters.list(volume_id=volume.id, language=None):
+            if cancel_event is not None and cancel_event.is_set():
+                raise Exception("Cancelled")
+            if chapter.id not in wanted or not chapter.is_available:
+                continue
+            paragraphs = html_to_text_paragraphs(ctx.files.load_text(chapter.content_file))
+            title = (chapter.title or "").strip() or f"Chapter {chapter.serial}"
+            if paragraphs and _txt_same_title(paragraphs[0], title):
+                paragraphs = paragraphs[1:]   # body repeats the heading: keep one
+            if not paragraphs:
+                continue
+            entries.append((title, paragraphs))
+    if not entries:
+        return 0
+
+    out = []
+    out.append((novel.title or "").strip())
+    authors = str(getattr(novel, "authors", "") or "").strip()
+    if authors:
+        out.append(f"by {authors}")
+    synopsis = html_to_text_paragraphs(getattr(novel, "synopsis", "") or "")
+    if synopsis:
+        out += ["", "SYNOPSIS", ""]
+        out.append("\n\n".join(synopsis))
+    out += ["", "", _TXT_RULE, "CONTENTS", _TXT_RULE, ""]
+    out += [title for title, _ in entries]
+
+    for title, paragraphs in entries:
+        out += ["", "", "", "", _TXT_RULE, title, _TXT_RULE, ""]
+        out.append("\n\n".join(paragraphs))
+    out += ["", "", "", "", _TXT_RULE, "THE END", _TXT_RULE, ""]
+
+    data = "\n".join(out)
+    tmp_path = f"{out_path}.tmp"
+    with open(tmp_path, "w", encoding="utf-8", newline="\n") as handle:
+        handle.write(data)
+    os.replace(tmp_path, out_path)
+    return len(entries)
+
+
 def _crawl_v4_with_progress_impl(
     url,
     chapter_range,
@@ -1485,6 +1727,9 @@ def _crawl_v4_with_progress_impl(
     on_epub_ready=None,
     on_part_ready=None,
     on_convert_note=None,
+    user_id=None,
+    on_retry_start=None,
+    on_retry_end=None,
 ):
     """Download the selected v4 chapters once, then fetch images and create the EPUB
     (or the requested output format)."""
@@ -1516,7 +1761,10 @@ def _crawl_v4_with_progress_impl(
     # The cover has already been discovered. Ignore only chapter illustrations.
     if should_ignore_chapter_images(url):
         ctx.config.crawler.ignore_images = True
-        print(f"[IMAGES] Skipping chapter images for {get_url_host(url)}")
+        print(f"[IMAGES] Skipping chapter images for {get_url_host(url)} (admin rule)")
+    elif user_ignores_chapter_images(user_id, url):
+        ctx.config.crawler.ignore_images = True
+        print(f"[IMAGES] Skipping chapter images for {get_url_host(url)} (user {user_id} setting)")
 
     if on_total_known:
         on_total_known(novel.chapter_count)
@@ -1616,6 +1864,41 @@ def _crawl_v4_with_progress_impl(
     ]
     failed_chapter_ids = list(dict.fromkeys(failed_chapter_ids + unavailable_chapter_ids))
 
+    # One automatic retry of ONLY the missing chapters, in this same run and on this
+    # same worker, before anything is sent. Manual /retry (resume_missing) is the
+    # user's follow-up if chapters are still missing after this.
+    if failed_chapter_ids and AUTO_RETRY_MISSING and not resume_missing and not cancel_event.is_set():
+        first_missing = len(failed_chapter_ids)
+        print(f"[AUTO RETRY] {first_missing} missing chapter(s) for {novel.title}: retrying once now")
+        if on_retry_start:
+            try:
+                on_retry_start(first_missing)
+            except Exception as error:
+                print(f"[AUTO RETRY] on_retry_start: {error}")
+        try:
+            try:
+                ctx.chapters.reopen_empty(failed_chapter_ids)
+            except Exception as error:
+                print(f"[AUTO RETRY] reopen failed: {error}")
+            # Short pause so a rate limit / network hiccup has a moment to clear.
+            if cancel_event.wait(5):
+                raise Exception("Cancelled")
+            download_chapter_batch(failed_chapter_ids, serial=False)
+            failed_chapter_ids = [
+                chapter_id for chapter_id in failed_chapter_ids
+                if not ctx.chapters.get(chapter_id).is_available
+            ]
+            print(
+                f"[AUTO RETRY] recovered {first_missing - len(failed_chapter_ids)} of "
+                f"{first_missing}; {len(failed_chapter_ids)} still missing"
+            )
+        finally:
+            if on_retry_end:
+                try:
+                    on_retry_end()
+                except Exception as error:
+                    print(f"[AUTO RETRY] on_retry_end: {error}")
+
     if failed_chapter_ids:
         print(
             f"[CHAPTER] {len(failed_chapter_ids)} chapter(s) failed and will be skipped: "
@@ -1694,6 +1977,24 @@ def _crawl_v4_with_progress_impl(
         )
         if not artifact.is_available:
             raise Exception("Failed to generate TEXT output")
+
+        # Also write the whole novel as one readable .txt next to the zip
+        # (the zip keeps chapters + images separate). Never fails the task.
+        try:
+            zip_file = str(ctx.files.resolve(artifact.output_file))
+            merged_file = os.path.join(
+                os.path.dirname(zip_file), split_artifact_name(os.path.basename(zip_file))[0] + ".txt"
+            )
+            try:
+                os.remove(merged_file)          # never send a stale file from an older run
+            except FileNotFoundError:
+                pass
+            count = build_merged_text_file(ctx, novel, chapters, merged_file, cancel_event)
+            print(f"[TXT MERGE] {count} chapter(s) -> {merged_file}")
+        except Exception as error:
+            if str(error) == "Cancelled":
+                raise
+            print(f"[TXT MERGE] skipped: {type(error).__name__}: {error}")
     else:
         artifact = ctx.binder.make_artifact(
             novel.id,
@@ -1886,6 +2187,9 @@ def crawl_v4_with_progress(
     on_epub_ready=None,
     on_part_ready=None,
     on_convert_note=None,
+    user_id=None,
+    on_retry_start=None,
+    on_retry_end=None,
 ):
     """Run v4 while restoring its global image setting after this task."""
     ctx, _ = _v4()
@@ -1905,6 +2209,9 @@ def crawl_v4_with_progress(
             on_epub_ready=on_epub_ready,
             on_part_ready=on_part_ready,
             on_convert_note=on_convert_note,
+            user_id=user_id,
+            on_retry_start=on_retry_start,
+            on_retry_end=on_retry_end,
         )
     finally:
         ctx.config.crawler.ignore_images = previous_ignore_images
@@ -4778,6 +5085,11 @@ def relay_finished_file_to_origin(task: dict, file_path: str, caption: str = "")
 if SERVER_ID == "s4":
     @bot.message_handler(commands=['start'])
     def start(message):
+        admin_task_id = admin_task_arg(message)
+        if admin_task_id is not None:
+            # Admin: /start <task_id> -> that pending task goes next in line
+            send_temp_message(message.chat.id, admin_start_task(admin_task_id), message.from_user.id)
+            return
         send_long_temp_message(
             message.chat.id,
             "👋 Welcome! I can help you download novels.\n"
@@ -4787,12 +5099,21 @@ if SERVER_ID == "s4":
             "Use /cancel to stop all your ongoing or queued downloads.\n"
             "Use /retry after an EPUB reports missing chapters (available for 20 hours).\n"
             "  Shortcuts: /retry <task_id>  or  /retry <url>\n"
+            "Use /settings to set your own defaults: file format, chapter range, skipping images, live progress.\n"
             "Use /progress for a snapshot of your running downloads.\n"
             "Use /queue to view pending and running downloads.\n"
             "Use /tasks to check bot downloads for the past 24 hours.\n"
             "Use /sources to see supported websites.\n"
             "Use /webtoepub for tutorials to download from unsupported websites or websites that are failing.\n\n"
-            "📢 Please join our main groups here @novelFinder and view our mini novel repository here @patiorjunrick1\n\n",
+            "📢 Please join our main groups here @novelFinder and view our mini novel repository here @patiorjunrick1\n\n"
+            + (
+                "Admin:\n"
+                "/start <id> or /download <id> — next in line (one-shot)\n"
+                "/pause <id> or /stop <id> — pause (back in queue after ~2 min)\n"
+                "/continue <id> — release a paused task now / re-queue failed or cancelled\n"
+                "/cancel <id> — cancel any task\n\n"
+                if message.from_user.id in ADMIN_USER_ID else ""
+            ),
             message.from_user.id
         )
 
@@ -5627,6 +5948,12 @@ if SERVER_ID == "s4":
         user_id = message.from_user.id
         chat_id = message.chat.id
 
+        admin_task_id = admin_task_arg(message)
+        if admin_task_id is not None:
+            # Admin: /cancel <task_id> cancels any user's pending/running task
+            send_temp_message(chat_id, admin_cancel_task(admin_task_id), user_id)
+            return
+
         conn = get_db_connection()
         if not conn:
             send_temp_message(chat_id, "⚠️ Database error. Try again.", user_id)
@@ -5673,6 +6000,271 @@ if SERVER_ID == "s4":
         )
         pending_prompts[user_id] = sent
 
+
+    # ---------------------- /settings (per-user preferences) ----------------------
+    SETTINGS_FORMAT_LABELS = {"ask": "Ask every time", "epub": "EPUB (always)", "txt": "Text (always)"}
+    SETTINGS_RANGE_LABELS = {"ask": "Ask every time", "all": "All chapters (always)"}
+
+    def _settings_summary(st):
+        sites = parse_image_sites(st.get("images_sites"))
+        if sites:
+            images = f"Skipped on {len(sites)} site(s)"
+        else:
+            images = "Kept on all sites (default)"
+        return {
+            "format": SETTINGS_FORMAT_LABELS.get(st.get("format"), "Ask every time"),
+            "range": SETTINGS_RANGE_LABELS.get(st.get("range"), "Ask every time"),
+            "images": images,
+            "progress": "On" if st.get("progress") != "off" else "Off",
+        }
+
+    def _settings_main(user_id):
+        st = get_user_settings(user_id)
+        sm = _settings_summary(st)
+        text = (
+            "⚙️ <b>Your settings</b>\n"
+            "These preferences are saved for <b>you only</b>. They never change anything for other users.\n\n"
+            f"📦 File format: <b>{sm['format']}</b>\n"
+            f"📏 Chapter range: <b>{sm['range']}</b>\n"
+            f"🖼 Chapter images: <b>{sm['images']}</b>\n"
+            f"📊 Live progress: <b>{sm['progress']}</b>\n\n"
+            "Tap a setting to read what it does and change it."
+        )
+        m = telebot.types.InlineKeyboardMarkup()
+        m.row(telebot.types.InlineKeyboardButton(f"📦 File format: {sm['format']}", callback_data="usr:fmt"))
+        m.row(telebot.types.InlineKeyboardButton(f"📏 Chapter range: {sm['range']}", callback_data="usr:rng"))
+        m.row(telebot.types.InlineKeyboardButton(f"🖼 Chapter images: {sm['images']}", callback_data="usr:img"))
+        m.row(telebot.types.InlineKeyboardButton(f"📊 Live progress: {sm['progress']}", callback_data="usr:prg"))
+        m.row(
+            telebot.types.InlineKeyboardButton("♻️ Reset all", callback_data="usr:reset"),
+            telebot.types.InlineKeyboardButton("✖ Close", callback_data="usr:close"),
+        )
+        return text, m
+
+    def _settings_options(current, options, prefix):
+        m = telebot.types.InlineKeyboardMarkup()
+        for value, label in options:
+            mark = "✅ " if value == current else ""
+            m.row(telebot.types.InlineKeyboardButton(f"{mark}{label}", callback_data=f"usr:{prefix}:{value}"))
+        m.row(telebot.types.InlineKeyboardButton("⬅️ Back", callback_data="usr:menu"))
+        return m
+
+    def _settings_format(user_id):
+        cur = get_user_setting(user_id, "format", "ask")
+        text = (
+            "📦 <b>Default file format</b>\n"
+            "Decides what file you get when a download finishes.\n\n"
+            "• <b>Ask every time</b> — after you choose the chapters, the bot shows the EPUB / Text buttons (default).\n"
+            "• <b>EPUB</b> — every download is an EPUB and the format question is skipped.\n"
+            "• <b>Text</b> — every download is a .txt.zip (chapters + images) plus one single .txt of the whole novel for text readers, and the format question is skipped.\n\n"
+            "It stays this way until you change it here again."
+        )
+        return text, _settings_options(cur, [("ask", "Ask every time"), ("epub", "Always EPUB"), ("txt", "Always Text")], "fmt")
+
+    def _settings_range(user_id):
+        cur = get_user_setting(user_id, "range", "ask")
+        text = (
+            "📏 <b>Default chapter range</b>\n"
+            "Decides whether the bot asks which chapters you want.\n\n"
+            "• <b>Ask every time</b> — you pick All chapters or a Custom range after the scan (default).\n"
+            "• <b>All chapters</b> — as soon as the scan finishes the whole novel is queued and the range question is skipped.\n\n"
+            "Need just a few chapters while this is on? Tap <b>⏭ Skip scan — enter range now</b> while the bot is scanning "
+            "and it will ask for a range."
+        )
+        return text, _settings_options(cur, [("ask", "Ask every time"), ("all", "Always all chapters")], "rng")
+
+    def _settings_progress(user_id):
+        cur = get_user_setting(user_id, "progress", "live")
+        text = (
+            "📊 <b>Live progress</b>\n"
+            "Controls the message that updates while your novel downloads.\n\n"
+            "• <b>On</b> — one message is edited every few seconds with percent, chapters, speed and time left (default).\n"
+            "• <b>Off</b> — you only get a short \"started\" note and then the finished file, so your chat stays quiet. "
+            "You can always send /progress to see a snapshot on demand.\n\n"
+            "Downloads are never slower or faster because of this setting."
+        )
+        return text, _settings_options(cur, [("live", "On — live updates"), ("off", "Off — quiet")], "prg")
+
+    def _settings_images(user_id):
+        st = get_user_settings(user_id)
+        sites = parse_image_sites(st.get("images_sites"))
+        listing = "\n".join(f"• <code>{html.escape(d)}</code>" for d in sites) if sites else "• none yet"
+        text = (
+            "🖼 <b>Chapter images / illustrations</b>\n"
+            "Some novels embed pictures inside chapters. Skipping them makes downloads faster and files smaller. "
+            "Covers are always kept.\n\n"
+            "Pick the websites where <b>you</b> want chapter images skipped. It works like the admin /ignoreimages "
+            "command, but only for your own downloads. Every other website keeps its images, and rules set by admins "
+            "still apply on top.\n\n"
+            "<b>Skipping images on these websites</b> (subdomains count too):\n"
+            f"{listing}\n\n"
+            "Tap ➕ to add a website, or 🗑 to remove one."
+        )
+        m = telebot.types.InlineKeyboardMarkup()
+        m.row(telebot.types.InlineKeyboardButton("➕ Add a website", callback_data="usr:img:add"))
+        for idx, d in enumerate(sites):
+            m.row(telebot.types.InlineKeyboardButton(f"🗑 {d}", callback_data=f"usr:img:del:{idx}"))
+        m.row(telebot.types.InlineKeyboardButton("⬅️ Back", callback_data="usr:menu"))
+        return text, m
+
+    def _settings_reset_confirm(user_id):
+        m = telebot.types.InlineKeyboardMarkup()
+        m.row(
+            telebot.types.InlineKeyboardButton("✅ Yes, reset", callback_data="usr:resetyes"),
+            telebot.types.InlineKeyboardButton("⬅️ No, go back", callback_data="usr:menu"),
+        )
+        return "♻️ <b>Reset all your settings?</b>\nEvery setting goes back to its default (ask every time, keep images, live progress on).", m
+
+    SETTINGS_SCREENS = {
+        "menu": _settings_main,
+        "fmt": _settings_format,
+        "rng": _settings_range,
+        "prg": _settings_progress,
+        "img": _settings_images,
+        "reset": _settings_reset_confirm,
+    }
+
+    def _settings_edit(chat_id, message_id, text, markup):
+        try:
+            bot.edit_message_text(text, chat_id, message_id, reply_markup=markup, parse_mode="HTML")
+        except telebot.apihelper.ApiTelegramException as error:
+            if "not modified" not in str(error).lower():
+                print(f"[SETTINGS EDIT] {error}")
+        except Exception as error:
+            print(f"[SETTINGS EDIT] {error}")
+
+    @bot.message_handler(commands=['settings', 'setting'])
+    def settings_command(message):
+        user_id = message.from_user.id
+        text, markup = _settings_main(user_id)
+        try:
+            bot.send_message(message.chat.id, text, reply_markup=markup, parse_mode="HTML")
+        except Exception as error:
+            print(f"[SETTINGS] {error}")
+
+    def _settings_add_site_reply(message, screen_chat_id, screen_message_id):
+        user_id = message.from_user.id
+        chat_id = message.chat.id
+        user_responded(user_id)
+        _complete_timed_reply(chat_id, user_id)
+        raw = (message.text or "").strip()
+        if raw.startswith("/"):
+            _dispatch_command(message)      # they typed another command: do that instead
+            return
+        domain = normalize_site_domain(raw)
+        if not domain:
+            send_temp_message(
+                chat_id,
+                "❌ That does not look like a website. Open /settings → Chapter images → ➕ and send something like "
+                "dreamy-translations.com",
+                user_id,
+            )
+            return
+        sites = parse_image_sites(get_user_setting(user_id, "images_sites", "[]"))
+        if domain in sites:
+            note = f"ℹ️ {domain} is already on your list."
+        elif len(sites) >= USER_IMAGE_SITES_MAX:
+            note = f"⚠️ You can list at most {USER_IMAGE_SITES_MAX} websites. Remove one first."
+        else:
+            sites.append(domain)
+            set_user_setting(user_id, "images_sites", json.dumps(sites))
+            note = f"✅ Chapter images will be skipped on {domain} for your downloads. Covers are kept."
+        send_temp_message(chat_id, note, user_id)
+        text, markup = _settings_images(user_id)
+        _settings_edit(screen_chat_id, screen_message_id, text, markup)
+
+    @bot.callback_query_handler(func=lambda call: (call.data or "").startswith("usr:"))
+    def handle_user_settings(call):
+        user_id = call.from_user.id
+        chat_id = call.message.chat.id
+        message_id = call.message.message_id
+        parts = call.data.split(":")
+        action = parts[1] if len(parts) > 1 else "menu"
+        value = parts[2] if len(parts) > 2 else None
+        toast = None
+        screen = action if action in SETTINGS_SCREENS else "menu"
+
+        if action == "close":
+            try:
+                bot.delete_message(chat_id, message_id)
+            except Exception:
+                _settings_edit(chat_id, message_id, "⚙️ Settings closed. Send /settings to open them again.", None)
+            bot.answer_callback_query(call.id)
+            return
+
+        if action == "fmt" and value in ("ask", "epub", "txt"):
+            toast = "Saved" if set_user_setting(user_id, "format", value) else "Could not save, try again"
+        elif action == "rng" and value in ("ask", "all"):
+            toast = "Saved" if set_user_setting(user_id, "range", value) else "Could not save, try again"
+        elif action == "prg" and value in ("live", "off"):
+            toast = "Saved" if set_user_setting(user_id, "progress", value) else "Could not save, try again"
+        elif action == "img":
+            if value == "add":
+                send_prompt(
+                    chat_id,
+                    "🖼 Send the website to skip chapter images on, for example dreamy-translations.com "
+                    "(pasting a full novel link also works).",
+                    user_id,
+                )
+                register_timed_next_step(chat_id, user_id, _settings_add_site_reply, "settings_site", chat_id, message_id)
+                bot.answer_callback_query(call.id)
+                return
+            elif value == "del" and len(parts) > 3 and parts[3].isdigit():
+                sites = parse_image_sites(get_user_setting(user_id, "images_sites", "[]"))
+                idx = int(parts[3])
+                if 0 <= idx < len(sites):
+                    removed = sites.pop(idx)
+                    set_user_setting(user_id, "images_sites", json.dumps(sites))
+                    toast = f"Removed {removed}"
+            screen = "img"
+        elif action == "resetyes":
+            toast = "All settings reset" if reset_user_settings(user_id) else "Could not reset, try again"
+            screen = "menu"
+
+        text, markup = SETTINGS_SCREENS[screen](user_id)
+        _settings_edit(chat_id, message_id, text, markup)
+        try:
+            bot.answer_callback_query(call.id, toast)
+        except Exception:
+            pass
+
+    @bot.message_handler(commands=['continue'])
+    def admin_continue(message):
+        user_id = message.from_user.id
+        if user_id not in ADMIN_USER_ID:
+            send_temp_message(
+                message.chat.id,
+                "ℹ️ /continue is for admins. To resume a download with missing chapters use /retry.",
+                user_id,
+            )
+            return
+        task_id = admin_task_arg(message)
+        if task_id is None:
+            send_temp_message(
+                message.chat.id,
+                "Usage: /continue <task_id>\n"
+                "Releases a task you paused/stopped right away, or re-queues a failed/cancelled one.",
+                user_id,
+            )
+            return
+        send_temp_message(message.chat.id, admin_continue_task(task_id), user_id)
+
+    @bot.message_handler(commands=['pause', 'stop'])
+    def admin_pause(message):
+        if message.from_user.id not in ADMIN_USER_ID:
+            bot.send_message(message.chat.id, "❌ Access Denied.")
+            return
+        task_id = admin_task_arg(message)
+        if task_id is None:
+            send_temp_message(
+                message.chat.id,
+                "Usage: /pause <task_id>  (or /stop <task_id>)\n"
+                f"Halts the task; it returns to the queue after ~{ADMIN_HOLD_SECONDS // 60} min "
+                "and resumes from the saved chapters.",
+                message.from_user.id,
+            )
+            return
+        send_temp_message(message.chat.id, admin_pause_task(task_id), message.from_user.id)
 
     @bot.message_handler(commands=['scan'])
     def scan_requests(message):
@@ -5741,7 +6333,11 @@ if SERVER_ID == "s4":
             with conn.cursor(cursor_factory=RealDictCursor) as cur:
                 cur.execute("""
                     SELECT id, user_id, url, chapter_range, status, server_id,
-                           crawler_version, novel_title, created_at, last_progress_at
+                           crawler_version, novel_title, created_at, last_progress_at,
+                           total_chapters, force_start,
+                           GREATEST(EXTRACT(EPOCH FROM (hold_until - NOW())), 0) AS hold_secs,
+                           progress_done, progress_total, progress_pct,
+                           progress_elapsed, progress_remaining, progress_speed
                     FROM tasks
                     WHERE status IN ('pending', 'running')
                     ORDER BY
@@ -5770,7 +6366,9 @@ if SERVER_ID == "s4":
                         f"🌐 URL: {t['url']}\n"
                         f"📖 Range: {t['chapter_range']}\n"
                         f"📌 Status: {t['status']}\n"
-                        f"🕒 Created: {t['created_at']}\n"
+                        + task_admin_state_line(t)
+                        + (task_progress_line(t) + "\n" if t['status'] == 'running' else "")
+                        + f"🕒 Created: {t['created_at']}\n"
                         f"-----------------------------\n"
                     )
 
@@ -5852,8 +6450,9 @@ if SERVER_ID == "s4":
             )
 
             text = (
-                f"📖 {title}\n\n"
-                f"🆔 Task ID: {t['id']}\n"
+                f"📖 {title}\n"
+                + ("🔁 Retrying missing chapters\n" if str(status).startswith("Retrying") else "")
+                + f"\n🆔 Task ID: {t['id']}\n"
                 f"🖥 Server: {t['server_id'] or '—'}\n"
                 f"⚙️ Crawler: {t['crawler_version']}\n"
                 f"🌐 URL: {t['url']}\n"
@@ -6739,7 +7338,7 @@ if SERVER_ID == "s4":
                     f"Select chapter range for @{PATIOR_BOT_USERNAME}.\n"
                     "Bot limits apply for free and premium users on that bot — send /cap to view limits.\n\n"
                     "📚 All chapters → full novel (subject to daily chapter limit)\n"
-                    "↔️ Custom range → e.g. 40-60 or 40 60"
+                    "↔️ Custom range → e.g. 40-60, 40 60, or one number for a single chapter"
                 ),
                 reply_markup=markup,
             )
@@ -6767,7 +7366,7 @@ if SERVER_ID == "s4":
             _drop_handoff_msgs(state, only=(chat_id, call.message.message_id))
             send_temp_message(
                 chat_id,
-                "↔️ Send the chapter range, e.g. 40-60 or 40 60",
+                "↔️ Send the chapter range, e.g. 40-60 or 40 60 (one number = that single chapter)",
                 user_id,
             )
             register_timed_next_step(
@@ -6794,14 +7393,18 @@ if SERVER_ID == "s4":
             pending_handoff.pop(user_id, None)
             _dispatch_command(message)
             return
-        parts = re.findall(r"\d+", text.replace("–", "-"))
-        if len(parts) != 2:
-            send_temp_message(chat_id, "❌ Invalid range. Use e.g. 40-60 or 40 60", user_id)
+        parsed = parse_chapter_range_text(text)
+        if parsed is None:
+            send_temp_message(
+                chat_id,
+                "❌ Invalid range. Use e.g. 40-60, 40 60, or one number for a single chapter.",
+                user_id,
+            )
             register_timed_next_step(
                 chat_id, user_id, get_wtr_handoff_custom_range, "wtr_range", token
             )
             return
-        start, end = int(parts[0]), int(parts[1])
+        start, end = parsed
         if start < 1 or end < start:
             send_temp_message(chat_id, "❌ Start must be ≥ 1 and ≤ end.", user_id)
             register_timed_next_step(
@@ -6917,6 +7520,11 @@ if SERVER_ID == "s4":
     @bot.message_handler(commands=['download'])
     def download(message):
         user_id = message.from_user.id
+        admin_task_id = admin_task_arg(message)
+        if admin_task_id is not None:
+            # Admin: /download <task_id> -> that pending task goes next in line
+            send_temp_message(message.chat.id, admin_start_task(admin_task_id), user_id)
+            return
         parts = (message.text or "").split(maxsplit=1)
         value = parts[1].strip() if len(parts) > 1 else ""
         if value:
@@ -6981,6 +7589,7 @@ if SERVER_ID == "s4":
         novel_title=None,
         total_chapters=None,
         output_format="epub",
+        default_format_note=False,
     ):
         conn = get_db_connection()
         if not conn:
@@ -7112,6 +7721,7 @@ if SERVER_ID == "s4":
             chat_id,
             "✅ Download task has been queued and will be processed shortly.\n"
             f"📦 Format: {output_format_label(output_format)}"
+            f"{' (your default — change it in /settings)' if default_format_note else ''}"
             f"{limit_note}"
             f"{site_wait_note}\n\n"
             "Send /download to create a new task.",
@@ -7135,8 +7745,18 @@ if SERVER_ID == "s4":
 
         pending_range_state.pop(user.id, None)
 
-        # Range is chosen: ask which file format they want before queueing.
+        # Range is chosen: ask which file format they want before queueing,
+        # unless this user saved a default format in /settings.
         chat_id = message.chat.id
+        pref_format = get_user_setting(user.id, "format", "ask")
+        if pref_format in OUTPUT_FORMATS:
+            pending_format_state.pop(user.id, None)
+            insert_task_direct(
+                chat_id, url, chapter_range, version, user.id, user.username,
+                user.first_name, user.last_name, novel_title, total_chapters,
+                output_format=pref_format, default_format_note=True,
+            )
+            return
         pending_format_state[user.id] = {
             "expires": time.time() + FORMAT_SESSION_SECONDS,
             "chat_id": chat_id,
@@ -7153,7 +7773,10 @@ if SERVER_ID == "s4":
         try:
             sent = bot.send_message(
                 chat_id,
-                "📦 Which file format do you want?",
+                "📦 Which file format do you want?\n\n"
+                "• EPUB — for e-reader apps (images, contents, bookmarks).\n"
+                "• Text — a .txt.zip (chapters + images, good for editing) AND one single .txt "
+                "with the whole novel, readable in any text reader or basic phone (no images).",
                 reply_markup=format_picker_markup(),
             )
         except Exception as e:
@@ -7337,6 +7960,20 @@ if SERVER_ID == "s4":
     "total_chapters": row["chapter_count"],
     "version": version,
 }
+        if get_user_setting(user_id, "range", "ask") == "all":
+            # Saved default in /settings: skip the range question.
+            pending_urls.pop(user_id, None)
+            send_temp_message(
+                chat_id,
+                "📚 Using your default: all chapters (change it in /settings).",
+                user_id,
+            )
+            insert_task(
+                message, url, "all", version, user=requester,
+                novel_title=row["title"], total_chapters=row["chapter_count"],
+            )
+            return
+
         start_range_timeout(requester, chat_id, url, version, row['title'], row['chapter_count'])
 
         ask_v4_range(chat_id, user_id)
@@ -7379,32 +8016,35 @@ if SERVER_ID == "s4":
         chat_id = message.chat.id
         pending_range_state.pop(user_id, None)
 
-        text = message.text.strip().replace("–", "-")
+        text = (message.text or "").strip()
+        if text.startswith("/"):
+            # A command typed while waiting for a range (e.g. "/cancel 345"): run it
+            # instead of reading its number as a chapter.
+            _dispatch_command(message)
+            return
 
-        try:
-            parts = re.findall(r"\d+", text)
+        parsed = parse_chapter_range_text(text)
+        error_text = None
+        if parsed is None:
+            error_text = "I could not find a chapter number in that."
+        else:
+            start, end = parsed
+            if start < 1:
+                error_text = "The first number must be at least 1."
+            elif end < start:
+                error_text = "The first number cannot be above the second number."
+            elif total_chapters is not None:
+                # When the scan was not skipped, clamp the end to the real final chapter.
+                if start > total_chapters:
+                    error_text = f"This novel only has {total_chapters} chapters."
+                else:
+                    end = min(end, total_chapters)
 
-            if len(parts) != 2:
-                raise ValueError
-
-            start, end = map(int, parts)
-
-            if start < 1 or end < start:
-                raise ValueError
-
-            # When scan was not skipped, clamp to the real final chapter.
-            if total_chapters is not None:
-                start = min(start, total_chapters)
-                end = min(end, total_chapters)
-
-                if start > end:
-                    raise ValueError
-
-        except (ValueError, TypeError):
+        if error_text:
             send_temp_message(
                 chat_id,
-                "❌ Invalid range. Send it like: 40-60 or 40 60\n"
-                "The first number must be at least 1 and cannot be above the last number.",
+                f"❌ {error_text}\n"
+                "Send a range like 40-60, 40 60 or 40 to 60, or one number (like 345) for a single chapter.",
                 user_id,
             )
             return
@@ -7495,7 +8135,7 @@ if SERVER_ID == "s4":
         send_temp_message(
             chat_id,
             "↔️ Send the chapter range you want.\n\n"
-            "Example: 40-60 or 40 60\n"
+            "Example: 40-60 or 40 60 (one number = that single chapter)\n"
             "This downloads chapter 40 through chapter 60.",
             user_id,
         )
@@ -7541,7 +8181,13 @@ if SERVER_ID == "s4":
                         server_id,
                         crawler_version,
                         created_at,
-                        completed_at
+                        completed_at,
+                        novel_title,
+                        total_chapters,
+                        force_start,
+                        GREATEST(EXTRACT(EPOCH FROM (hold_until - NOW())), 0) AS hold_secs,
+                        progress_done, progress_total, progress_pct,
+                        progress_elapsed, progress_remaining, progress_speed
                     FROM tasks
                     ORDER BY created_at
                 """)
@@ -7570,7 +8216,9 @@ if SERVER_ID == "s4":
                         f"🖥 Server: {t['server_id']}\n"
                         f"⚙️ Crawler: {t['crawler_version']}\n"
                         f"📌 Status: {t['status']}\n"
-                        f"🌐 URL: {t['url']}\n"
+                        + task_admin_state_line(t)
+                        + (task_progress_line(t) + "\n" if t['status'] == 'running' else "")
+                        + f"🌐 URL: {t['url']}\n"
                         f"📖 Range: {t['chapter_range']}\n"
                         f"🕒 Created: {t['created_at']}\n"
                         f"✅ Completed: {t['completed_at']}\n"
@@ -8073,6 +8721,281 @@ def restore_cancelled_retry(task_id):
         conn.close()
 
 
+ADMIN_HOLD_SECONDS = 120  # /pause and /stop: task returns to the queue after ~2 minutes
+
+
+def admin_task_arg(message):
+    """Task id from '/cmd 123' when the sender is an admin, else None."""
+    if message.from_user.id not in ADMIN_USER_ID:
+        return None
+    parts = (message.text or "").split()
+    if len(parts) < 2 or not parts[1].strip().isdigit():
+        return None
+    return int(parts[1].strip())
+
+
+def _notify_task_owner(row, text):
+    try:
+        send_task_message(row["chat_id"], text, row["user_id"])
+    except Exception as error:
+        print(f"[ADMIN NOTIFY OWNER] {error}")
+
+
+def admin_start_task(task_id):
+    """Admin /start <id> (or /download <id>): make a task the next one picked (one-shot).
+
+    Pending/held tasks are boosted; failed / upload_failed / cancelled tasks are
+    re-queued first. Only one task can hold the boost at a time.
+    """
+    conn = get_db_connection()
+    if not conn:
+        return "⚠️ Database error."
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT id, status FROM tasks WHERE id=%s FOR UPDATE", (task_id,))
+            row = cur.fetchone()
+            if not row:
+                return f"❌ Task {task_id} not found."
+            st = row["status"]
+            if st == "running":
+                return f"ℹ️ Task {task_id} is already running."
+            if st in ("failed", "upload_failed", "cancelled"):
+                cur.execute(
+                    """
+                    UPDATE tasks
+                    SET status='pending', error=NULL, completed_at=NULL,
+                        server_id=NULL, run_id=NULL, last_progress_at=NULL,
+                        force_start=TRUE, hold_until=NULL
+                    WHERE id=%s
+                    """,
+                    (task_id,),
+                )
+            elif st == "pending":
+                cur.execute(
+                    "UPDATE tasks SET force_start=TRUE, hold_until=NULL WHERE id=%s",
+                    (task_id,),
+                )
+            else:
+                return f"ℹ️ Task {task_id} is {st}; it cannot be moved next in line."
+            cur.execute(
+                "UPDATE tasks SET force_start=FALSE WHERE id<>%s AND force_start",
+                (task_id,),
+            )
+        conn.commit()
+        return (
+            f"⏭ Task {task_id} marked next in line (one-shot). It skips the fairness order "
+            "and /limitsite wait. Use /pause on a running task if you need a worker free right away."
+        )
+    except Exception as error:
+        return f"❌ Could not start task {task_id}: {error}"
+    finally:
+        conn.close()
+
+
+def admin_continue_task(task_id):
+    """Admin /continue <id>: release a paused/stopped task now, or re-queue a failed/cancelled one."""
+    conn = get_db_connection()
+    if not conn:
+        return "⚠️ Database error."
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id, status, hold_until > NOW() AS held FROM tasks WHERE id=%s FOR UPDATE",
+                (task_id,),
+            )
+            row = cur.fetchone()
+            if not row:
+                return f"❌ Task {task_id} not found."
+            st = row["status"]
+            if st == "pending":
+                if not row["held"]:
+                    return f"ℹ️ Task {task_id} is already waiting in the queue (not paused)."
+                cur.execute("UPDATE tasks SET hold_until=NULL WHERE id=%s", (task_id,))
+                msg = f"▶️ Task {task_id} released. It is back in the queue now and resumes from the saved chapters."
+            elif st in ("failed", "upload_failed", "cancelled"):
+                cur.execute(
+                    """
+                    UPDATE tasks
+                    SET status='pending', error=NULL, completed_at=NULL,
+                        server_id=NULL, run_id=NULL, last_progress_at=NULL,
+                        hold_until=NULL, force_start=FALSE
+                    WHERE id=%s
+                    """,
+                    (task_id,),
+                )
+                msg = f"▶️ Task {task_id} ({st}) re-queued as pending."
+            elif st == "running":
+                return f"ℹ️ Task {task_id} is already running."
+            else:
+                return f"ℹ️ Task {task_id} is {st}; nothing to continue."
+        conn.commit()
+        return msg
+    except Exception as error:
+        return f"❌ Could not continue task {task_id}: {error}"
+    finally:
+        conn.close()
+
+
+def admin_pause_task(task_id):
+    """Admin /pause|/stop <id>: halt a running task (or hold a pending one) for ~2 min."""
+    conn = get_db_connection()
+    if not conn:
+        return "⚠️ Database error."
+    row = None
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id, status, chat_id, user_id FROM tasks WHERE id=%s FOR UPDATE",
+                (task_id,),
+            )
+            row = cur.fetchone()
+            if not row:
+                return f"❌ Task {task_id} not found."
+            if row["status"] not in ("pending", "running"):
+                return f"ℹ️ Task {task_id} is {row['status']}; only pending or running tasks can be paused."
+            was_running = row["status"] == "running"
+            # server_id is cleared so any worker (including the same one) can resume it;
+            # chapters already downloaded stay in the cache.
+            cur.execute(
+                """
+                UPDATE tasks
+                SET status='pending',
+                    force_start=FALSE,
+                    hold_until=NOW() + (%s * INTERVAL '1 second'),
+                    run_id=NULL,
+                    server_id=NULL,
+                    completed_at=NULL,
+                    last_progress_at=NULL
+                WHERE id=%s
+                """,
+                (ADMIN_HOLD_SECONDS, task_id),
+            )
+        conn.commit()
+    except Exception as error:
+        return f"❌ Could not pause task {task_id}: {error}"
+    finally:
+        conn.close()
+
+    if was_running:
+        # If it runs in this process, stop it immediately; other servers notice
+        # within ~10 s when their watcher sees the task back in 'pending'.
+        with running_lock:
+            ev = running_processes.get(task_id)
+        if ev:
+            try:
+                ev.set()
+            except Exception:
+                pass
+    _notify_task_owner(
+        row,
+        f"⏸ Task {task_id} was paused by an admin. It returns to the queue in about "
+        f"{ADMIN_HOLD_SECONDS // 60} minutes and continues from the saved chapters.",
+    )
+    return (
+        f"⏸ Task {task_id} {'stopped' if was_running else 'held'}. "
+        f"Back in the queue in ~{ADMIN_HOLD_SECONDS // 60} min, or send /continue {task_id} to release it now."
+    )
+
+
+def admin_cancel_task(task_id):
+    """Admin /cancel <id>: cancel any pending/running task, whoever owns it."""
+    conn = get_db_connection()
+    if not conn:
+        return "⚠️ Database error."
+    row = None
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT id, status, is_user_retry, chat_id, user_id
+                FROM tasks WHERE id=%s FOR UPDATE
+                """,
+                (task_id,),
+            )
+            row = cur.fetchone()
+            if not row:
+                return f"❌ Task {task_id} not found."
+            if row["status"] not in ("pending", "running"):
+                return f"ℹ️ Task {task_id} is {row['status']}; only pending or running tasks can be cancelled."
+            restored = False
+            if row["is_user_retry"] and row["status"] == "pending":
+                restored = restore_retry_state(cur, task_id, "pending")
+            if not restored:
+                cur.execute("UPDATE tasks SET status='cancelled' WHERE id=%s", (task_id,))
+        conn.commit()
+    except Exception as error:
+        return f"❌ Could not cancel task {task_id}: {error}"
+    finally:
+        conn.close()
+
+    with running_lock:
+        ev = running_processes.pop(task_id, None)
+    if ev:
+        try:
+            ev.set()
+        except Exception:
+            pass
+    _notify_task_owner(row, f"❌ Task {task_id} was cancelled by an admin.")
+    return f"❌ Task {task_id} cancelled."
+
+
+def _fmt_task_dur(seconds):
+    seconds = max(0, int(round(float(seconds or 0))))
+    minutes, secs = divmod(seconds, 60)
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours:02d}:{minutes:02d}:{secs:02d}" if hours else f"{minutes:02d}:{secs:02d}"
+
+
+def task_progress_line(t):
+    """One-line progress for a task row (same numbers /progress shows).
+
+    Uses this process's live snapshot when it is the worker, otherwise the
+    progress_* columns every worker writes to the DB. Empty for non-running tasks.
+    """
+    if t.get("status") != "running":
+        return ""
+    snap = progress_snapshots.get(t["id"]) or {}
+    done = snap.get("done")
+    if done is None:
+        done = t.get("progress_done") or 0
+    total = snap.get("total") or t.get("progress_total") or t.get("total_chapters") or 0
+    pct = snap.get("pct")
+    if pct is None:
+        pct = float(t.get("progress_pct") or 0)
+    elapsed = snap.get("elapsed")
+    if elapsed is None:
+        elapsed = float(t.get("progress_elapsed") or 0)
+    remaining = snap.get("remaining")
+    if remaining is None:
+        remaining = float(t.get("progress_remaining") or 0)
+    speed = snap.get("speed")
+    if speed is None:
+        speed = float(t.get("progress_speed") or 0)
+    if not done and not total:
+        return "📊 Progress: starting… (no chapter data yet)"
+    chapters = f"{done}/{total}" if total else f"{done}"
+    status_text = str(snap.get("status") or t.get("progress_status") or "")
+    retry_prefix = "🔁 Retrying missing chapters • " if status_text.startswith("Retrying") else ""
+    return (
+        f"{retry_prefix}📊 Progress: {pct:.1f}% • {chapters} chapters • ⚡ {speed:.2f} s/chapter"
+        f" • ⏱ Elapsed {_fmt_task_dur(elapsed)} • ⌛ Remaining {_fmt_task_dur(remaining)}"
+    )
+
+
+def task_admin_state_line(t):
+    """'Paused' / 'next in line' marker for pending tasks (set by admin commands)."""
+    try:
+        hold = float(t.get("hold_secs") or 0)
+    except Exception:
+        hold = 0
+    if t.get("status") == "pending":
+        if hold > 0:
+            return f"⏸ Paused by admin — back in queue in {int(hold)}s\n"
+        if t.get("force_start"):
+            return "⏭ Next in line (admin)\n"
+    return ""
+
+
 def mark_failed(task_id, keep_retryable=False):
     conn = get_db_connection()
     if conn:
@@ -8212,6 +9135,7 @@ def process_tasks_loop(generation):
                           AND NOT t.is_user_retry
                           AND (t.server_id IS NULL OR t.server_id != %s)
                           {limited_site_block_sql("t")}
+                          {task_hold_guard_sql("t")}
                         ORDER BY t.id ASC
                         LIMIT 1
                         FOR UPDATE OF t SKIP LOCKED
@@ -8238,7 +9162,9 @@ def process_tasks_loop(generation):
                           AND (NOT t.is_user_retry OR t.retry_server_id = %s)
                           AND (t.is_user_retry OR t.server_id IS NULL OR t.server_id != %s)
                           {limited_site_block_sql("t")}
+                          {task_hold_guard_sql("t")}
                         ORDER BY
+                            CASE WHEN COALESCE(t.force_start, FALSE) THEN 0 ELSE 1 END,
                             CASE WHEN t.is_user_retry THEN 0 ELSE 1 END,
                             CASE
                                 WHEN (
@@ -8272,6 +9198,8 @@ def process_tasks_loop(generation):
                     SET status='running',
                         server_id=%s,
                         run_id=%s,
+                        force_start=FALSE,
+                        hold_until=NULL,
                         last_progress_at=NOW()
                     WHERE id=%s
                     """,
@@ -8404,9 +9332,14 @@ def crawl_task(task):
     # Mutable so background scan / on_total_known can fill title later
     title_holder = {"title": novel_title}
 
+    retry_state = {"active": False, "count": 0}
+
     def title_line():
         t = title_holder.get("title") or ""
-        return f"📖 {t}\n\n" if t else ""
+        head = f"📖 {t}\n" if t else ""
+        if retry_state["active"]:
+            head += f"🔁 Retrying {retry_state['count']} missing chapter(s)...\n"
+        return f"{head}\n" if head else ""
 
     def on_total_known(total):
         range_desc_holder["desc"] = format_range_desc(chapter_range, total)
@@ -8449,7 +9382,13 @@ def crawl_task(task):
 
     # Decide whether this user gets live progress or a static notice
     user_running = _count_user_running_tasks(user_id)
-    live_progress = user_running <= MAX_LIVE_PROGRESS_PER_USER
+    progress_opted_out = get_user_setting(user_id, "progress", "live") == "off"
+    live_progress = user_running <= MAX_LIVE_PROGRESS_PER_USER and not progress_opted_out
+    live_off_reason = (
+        "You turned off live progress in /settings, so progress messages are paused for you."
+        if progress_opted_out
+        else "You have more than one running task, so live progress updates are paused for you to avoid Telegram rate limits."
+    )
 
     if live_progress:
         progress_msg = send_task_message_24h(
@@ -8463,8 +9402,7 @@ def crawl_task(task):
             (
                 f"{title_line()}"
                 f"✅ Task {task_id} has started downloading.\n\n"
-                "You have more than one running task, so live progress updates "
-                "are paused for you to avoid Telegram rate limits.\n\n"
+                f"{live_off_reason}\n\n"
                 "Use /progress to view a snapshot of all your running tasks."
             ),
             user_id,
@@ -8491,6 +9429,7 @@ def crawl_task(task):
 
     stop_watcher = threading.Event()
     hard_limit_hit = {"flag": False}
+    admin_halt = {"flag": False}  # an admin /pause or /stop put the task back to 'pending'
 
     def _watch_cancel_and_limits():
         while not stop_watcher.is_set() and not cancel_event.is_set():
@@ -8514,6 +9453,12 @@ def crawl_task(task):
                         )
                         row = cur.fetchone()
                         if row and row["status"] == "cancelled":
+                            cancel_event.set()
+                            return
+                        if row and row["status"] == "pending":
+                            # Admin /pause or /stop re-queued it: halt this run, keep the cache.
+                            admin_halt["flag"] = True
+                            print(f"[ADMIN HALT] task={task_id} set back to pending — stopping run")
                             cancel_event.set()
                             return
                         # Background scan may fill title after user skipped scan UI
@@ -8556,6 +9501,11 @@ def crawl_task(task):
 
     def on_progress(done, total):
         pct = (done / total * 100) if total else 0
+        status_label = (
+            f"Retrying missing chapters ({done}/{total})"
+            if retry_state["active"]
+            else f"Downloading chapters ({done}/{total})"
+        )
         now = time.time()
         elapsed = max(0.0, now - crawl_started_at)
         speed = elapsed / done if done else 0.0
@@ -8566,7 +9516,7 @@ def crawl_task(task):
             "done": done,
             "total": total,
             "pct": pct,
-            "status": f"Downloading chapters ({done}/{total})",
+            "status": status_label,
             "elapsed": elapsed,
             "remaining": remaining,
             "speed": speed,
@@ -8589,7 +9539,7 @@ def crawl_task(task):
                 f"📊 Progress: {pct:.1f}%\n"
                 f"📖 Currently At: Chapter {done}\n"
                 f"🔍 Range: from {range_desc_holder['desc']}\n\n"
-                f"📌 Status: Downloading chapters ({done}/{total})\n\n"
+                f"📌 Status: {status_label}\n\n"
                 f"⏱ Elapsed: {format_progress_duration(elapsed)}\n"
                 f"⌛ Remaining: {format_progress_duration(remaining)}\n"
                 f"⚡ Speed: {speed:.2f} s/chapter"
@@ -8603,6 +9553,28 @@ def crawl_task(task):
                 # swallow — do not block the crawl
             except Exception:
                 pass
+
+    def on_retry_start(count):
+        """Worker is retrying the missing chapters once, before sending the file."""
+        retry_state.update({"active": True, "count": count})
+        progress_snapshot["status"] = f"Retrying {count} missing chapter(s)"
+        last_edit["t"] = 0.0
+        _touch_progress(task_id, progress_snapshot)
+        if live_progress and progress_msg:
+            try:
+                bot.edit_message_text(
+                    f"{title_line()}"
+                    f"📥 Downloading Task {task_id}...\n\n"
+                    f"📊 Progress: {progress_snapshot.get('pct', 0):.1f}%\n"
+                    f"📌 Status: {progress_snapshot['status']}",
+                    chat_id,
+                    progress_msg.message_id,
+                )
+            except Exception:
+                pass
+
+    def on_retry_end():
+        retry_state["active"] = False
 
     def on_image_progress(done, total):
         pct = (done / total * 100) if total else 0
@@ -8982,6 +9954,9 @@ def crawl_task(task):
                 on_epub_ready=on_epub_ready,
                 on_part_ready=on_part_ready,
                 on_convert_note=on_convert_note,
+                user_id=user_id,
+                on_retry_start=on_retry_start,
+                on_retry_end=on_retry_end,
             )
         else:
             epub_path, actual_total_chapters, novel_title, novel_synopsis, cover_source = crawl_v3_with_progress(
@@ -9004,6 +9979,14 @@ def crawl_task(task):
             cleanup_bot_message(user_id, chat_id, progress_msg.message_id)
         if convert_msg["id"]:
             cleanup_bot_message(user_id, chat_id, convert_msg["id"])
+
+        if str(e) == "Cancelled" and admin_halt.get("flag") and not hard_limit_hit.get("flag"):
+            # Admin /pause or /stop: the row is already 'pending' (held ~2 min).
+            # Chapter cache is kept; just drop the temp folder and free the worker.
+            print(f"[ADMIN HALT] task={task_id} stopped, will be picked up again after the hold")
+            restore_cancelled_retry(task_id)  # no-op unless the task was cancelled meanwhile
+            shutil.rmtree(temp_folder, ignore_errors=True)
+            return
 
         if str(e) == "Cancelled":
             # Hard wall-clock limit: keep v4 chapter cache, mark failed with a
@@ -9194,6 +10177,26 @@ def crawl_task(task):
     else:
         # v3 already bakes the chapter range into its own generated filename
         epub_files = [original_name]
+
+    # Text format: besides the .txt.zip, also send the single merged .txt (if it was built).
+    if (
+        task['crawler_version'] == "v4"
+        and not parts_state["active"]
+        and epub_files
+        and epub_files[0].lower().endswith(".txt.zip")
+    ):
+        try:
+            merged_src = os.path.join(
+                os.path.dirname(epub_path), split_artifact_name(original_name)[0] + ".txt"
+            )
+            if os.path.isfile(merged_src):
+                merged_name = split_artifact_name(epub_files[0])[0] + ".txt"
+                merged_dst = os.path.join(epub_folder, merged_name)
+                if os.path.abspath(merged_src) != os.path.abspath(merged_dst):
+                    os.replace(merged_src, merged_dst)
+                epub_files.append(merged_name)
+        except Exception as error:
+            print(f"[TXT MERGE] could not attach merged .txt: {error}")
 
     # ---------------- shared: send epub(s), same for v3 & v4 ----------------
     try:
@@ -9444,11 +10447,16 @@ def crawl_task(task):
             msg = send_task_message_24h(
                 chat_id,
                 (
-                    f"⚠️ This file was delivered with {missing_chapter_count} missing chapter(s).\n\n"
+                    f"⚠️ This file was delivered with {missing_chapter_count} missing chapter(s)"
+                    + (
+                        " even after your retry.\n\n"
+                        if task.get("is_user_retry")
+                        else (" even after an automatic retry.\n\n" if AUTO_RETRY_MISSING else ".\n\n")
+                    ) +
                     f"🆔 Task ID: {task_id}\n"
                     f"🔗 URL: {url}\n\n"
                     "Send /retry within 20 hours (or /retry <task_id> / /retry <url>) "
-                    "to retry only the missing chapters. Anyone may retry this task."
+                    "to try the missing chapters again. Anyone may retry this task."
                 ),
                 user_id,
                 is_final=True,
@@ -9881,9 +10889,14 @@ def cleanup_old_tasks():
                 with conn.cursor() as cur:
                     # Keep retry-eligible tasks until their 20-hour retry window and
                     # 24-hour local-cache retention period have both elapsed.
+                    # Never delete tasks that are still waiting or running: a task
+                    # queued behind /limitsite / fairness ordering can legitimately
+                    # wait more than 24h, and deleting its row hides it from
+                    # /logs, /queue and /progress while the crawler keeps going.
                     cur.execute("""
                         DELETE FROM tasks
                         WHERE created_at IS NOT NULL
+                          AND status NOT IN ('pending', 'running')
                           AND created_at < NOW() - INTERVAL '1 day'
                           AND (
                               retry_expires_at IS NULL
