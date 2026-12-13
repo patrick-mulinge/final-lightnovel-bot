@@ -138,7 +138,7 @@ class ScraperService:
             if firefox:
                 from scraper import BidiSolver
 
-                return BidiSolver(executable=firefox, mode=mode)
+                return self._wrap_s4(BidiSolver(executable=firefox, mode=mode))
             if wanted == "firefox":
                 logger.info("No Firefox executable found; challenges will not be solved")
                 return None
@@ -147,10 +147,25 @@ class ScraperService:
         if chromium:
             from scraper import CdpSolver
 
-            return CdpSolver(executable=chromium, mode=mode)
+            return self._wrap_s4(CdpSolver(executable=chromium, mode=mode))
 
         logger.info("No browser executable found; challenges will not be solved")
         return None
+
+    @staticmethod
+    def _wrap_s4(solver):
+        """On the standalone S4 worker, try cfsolve then expose the real window."""
+        import os
+
+        if solver is None or os.environ.get("LNCRAWL_S4") != "1":
+            return solver
+        try:
+            import s4_browser
+        except Exception:
+            logger.warning("LNCRAWL_S4=1 but s4_browser could not be imported", exc_info=True)
+            return solver
+        logger.info("S4 solver wrapper enabled (%s)", type(solver).__name__)
+        return s4_browser.wrap(solver)
 
     def _crawl_settings(self) -> Dict[str, Any]:
         """The settings that describe crawl traffic, shared state included."""
