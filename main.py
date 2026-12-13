@@ -266,6 +266,15 @@ HANDOFF_GROUP = (os.environ.get("HANDOFF_GROUP") or "@patiorjunrick1").strip() o
 # Only used to read wtrlab chapter_pull counts for /cap and cross-bot limit checks.
 # Optional on final; if unset, chapter-usage lines on /cap show "needs CHAPTER_DATABASE_URL".
 CHAPTER_DATABASE_URL = (os.environ.get("CHAPTER_DATABASE_URL") or "").strip()
+# TEST_BOT=1 is the standalone trial. It must use its own schema and must not
+# open the shared chapter database, even if those variables leaked in from
+# another process on the same machine.
+TEST_BOT = os.environ.get("TEST_BOT", "").strip().lower() in ("1", "true", "yes", "on")
+DB_SCHEMA = (os.environ.get("DB_SCHEMA") or "").strip()
+if TEST_BOT:
+    CHAPTER_DATABASE_URL = ""
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,62}", DB_SCHEMA):
+        raise SystemExit("TEST_BOT=1 requires DB_SCHEMA, for example s4test. Refusing to start.")
 WTR_PREMIUM_CHAPTERS_PER_DAY = int(os.environ.get("WTR_PREMIUM_CHAPTERS_PER_DAY", "1000") or "1000")
 WTR_PREMIUM_TASKS_PER_DAY = int(os.environ.get("WTR_PREMIUM_TASKS_PER_DAY", "3") or "3")
 
@@ -367,6 +376,7 @@ DB_PORT = int(os.environ.get("DB_PORT") or "29301")
 DB_NAME = (os.environ.get("DB_NAME") or "_4f9e4d342580").strip()
 DB_USER = (os.environ.get("DB_USER") or "_c676b0c0215f5654").strip()
 DB_PASSWORD = (os.environ.get("DB_PASSWORD") or "").strip()
+_schema_announced = False
 
 def get_db_connection():
     try:
@@ -381,6 +391,17 @@ def get_db_connection():
             connect_timeout=10,
             options="-c statement_timeout=15000 -c lock_timeout=10000 -c idle_in_transaction_session_timeout=30000"
         )
+        if DB_SCHEMA:
+            # Own schema only. No public fallback, so a missing test table
+            # errors instead of reading the live bot's tasks or scans.
+            with conn.cursor() as cur:
+                cur.execute(f"CREATE SCHEMA IF NOT EXISTS {DB_SCHEMA}")
+                cur.execute(f"SET search_path TO {DB_SCHEMA}")
+            conn.commit()
+            global _schema_announced
+            if not _schema_announced:
+                print(f"[DB] TEST schema {DB_SCHEMA} only. Live tables are not visible.")
+                _schema_announced = True
         return conn
     except Exception as e:
         print(f"[DB ERROR] Could not connect: {e}")
@@ -1582,6 +1603,17 @@ def _v4():
             ctx.sources.rejected = _NeverReject()
         except Exception as e:
             print(f"[V4 INIT WARNING] Could not patch ctx.sources.rejected: {e}")
+        if os.environ.get("LNCRAWL_S4") == "1" or SERVER_ID == "s4":
+            try:
+                import s4_browser
+                s4_browser.set_notifier(
+                    lambda chat_id, text, user_id: send_task_message(
+                        chat_id, text, user_id, is_final=True
+                    )
+                )
+                print("[S4] challenge notifier installed")
+            except Exception as e:
+                print(f"[S4] notifier not installed: {e}")
         _v4_mod_cache["ctx"] = ctx
         _v4_mod_cache["OutputFormat"] = OutputFormat
     return _v4_mod_cache["ctx"], _v4_mod_cache["OutputFormat"]
@@ -2542,7 +2574,15 @@ def process_preview_loop():
             conn.commit()
 
             try:
-                novel = preview_novel_v4(req['url']) if req['version'] == 'v4' else preview_novel_v3(req['url'])
+                if req['version'] == 'v4':
+                    try:
+                        import s4_browser
+                        s4_browser.set_job(req.get('chat_id'), req.get('user_id'), req.get('id'), req.get('url') or "")
+                    except Exception:
+                        pass
+                    novel = preview_novel_v4(req['url'])
+                else:
+                    novel = preview_novel_v3(req['url'])
                 with conn.cursor() as cur:
                     cur.execute("""
                         UPDATE preview_requests
@@ -2621,6 +2661,12 @@ def process_preview_loop():
                         """, (retry_count, f"{error_text} (retry {retry_count}/{MAX_RETRIES})", req['id']))
                         conn.commit()
                     print(f"[PREVIEW] ID {req['id']} retrying ({retry_count}/{MAX_RETRIES}): {error_text}")
+            finally:
+                try:
+                    import s4_browser
+                    s4_browser.clear_job()
+                except Exception:
+                    pass
         except Exception as error:
             print(f"[PREVIEW WORKER ERROR] {error}")
         finally:
@@ -9310,6 +9356,11 @@ def crawl_task(task):
         f"user={user_id} title={novel_title!r} range={chapter_range!r} "
         f"url={url} crawler={task.get('crawler_version')}"
     )
+    try:
+        import s4_browser
+        s4_browser.set_job(chat_id, user_id, task_id, url)
+    except Exception:
+        pass
 
     temp_folder = os.path.join("./novels", f"{user_id}_{task_id}_{uuid.uuid4().hex[:8]}")
     os.makedirs(temp_folder, exist_ok=True)
@@ -10502,6 +10553,11 @@ def crawl_task(task):
             f"[CRAWL END] server={SERVER_ID} task={task_id} "
             f"user={user_id} title={title_holder.get('title')!r} url={url}"
         )
+        try:
+            import s4_browser
+            s4_browser.clear_job()
+        except Exception:
+            pass
         shutil.rmtree(temp_folder, ignore_errors=True)
         # Best-effort cleanup of Firefox / geckodriver temp dirs left by lncrawl
         _cleanup_browser_temps()
