@@ -27,6 +27,8 @@ _cfsolve_tried: dict[str, float] = {}
 _wrapped_ids: set[int] = set()
 _headless_ok: dict[str, float] = {}
 _headed_at: dict[str, float] = {}
+_rejected: dict[str, float] = {}      # origin -> when a replayed clearance was refused
+_resolved_at: dict[str, float] = {}   # origin -> last forced re-solve (rate limit)
 
 
 def set_notifier(fn: Callable[..., None]) -> None:
@@ -407,6 +409,10 @@ def wrap(solver):
         # second call for the same site within 3 minutes as proof that the
         # headless result did not hold, and go straight to the visible window.
         repeat = now - _headless_ok.get(origin, 0) < 180
+        # A replay the site refused is the same proof, even when the second solve
+        # arrives minutes later (see patch_clearance_tier).
+        if now - _rejected.get(origin, 0) < 900:
+            repeat = True
         recently_headed = now - _headed_at.get(origin, 0) < 600
         print(f"[S4] solve {origin} mode={mode} interactive={interactive} repeat={repeat}")
         from scraper.browser import browser_slot
@@ -506,4 +512,78 @@ def patch_planner() -> None:
         print(f"[S4] planner patch not applied: {type(exc).__name__}: {exc}")
 
 
+# ---------------------------------------------------------------------------
+# Clearance fix: a refused clearance must lead to a fresh solve.
+#
+# ClearanceTier solves once, stores the clearance (in its own `_held` map and in
+# the scraper's per-site memory) and replays it. When the site refuses the replay
+# (403 / challenge page again) the planner answers "re-solving on the current
+# identity", but nothing drops the stored clearance, so the next attempt replays
+# the very same cookies and the solver is never called again. wrap() therefore
+# never sees a second call and never opens the visible window; the task just
+# burns its attempts and fails.
+#
+# This wraps ClearanceTier.send: if a clearance was sent and refused, drop it
+# everywhere, remember the refusal (wrap() then goes straight to the window), and
+# send once more inside the same attempt. At most once per site per 10 minutes.
+# Set S4_CLEARANCE_PATCH=0 to turn it off.
+# ---------------------------------------------------------------------------
+_clearance_patched = False
+
+
+def _looks_refused(response: Any) -> bool:
+    try:
+        if getattr(response, "status_code", 0) in (403, 503):
+            return True
+        headers = getattr(response, "headers", None) or {}
+        return bool(headers.get("cf-mitigated"))
+    except Exception:
+        return False
+
+
+def patch_clearance_tier() -> None:
+    global _clearance_patched
+    if _clearance_patched or os.environ.get("S4_CLEARANCE_PATCH", "1") == "0":
+        return
+    try:
+        from scraper.tiers.clearance import ClearanceTier
+        from scraper.utils.url_tools import extract_base
+
+        original_send = ClearanceTier.send
+
+        def send(self, call):
+            response = original_send(self, call)
+            if call.clearance is None or not getattr(self.solver, "interactive", False):
+                return response
+            if not _looks_refused(response):
+                return response
+            origin = extract_base(call.url)
+            now = time.time()
+            if now - _resolved_at.get(origin, 0) < 600:
+                return response
+            _resolved_at[origin] = now
+            _rejected[origin] = now
+            print(f"[S4] {origin} refused the saved clearance (HTTP {response.status_code}); dropping it and solving again")
+            with self._lock:
+                self._held.pop(origin, None)
+            if self._store is not None:
+                try:
+                    self._store(origin, None)
+                except Exception as exc:
+                    print(f"[S4] could not clear the stored clearance: {type(exc).__name__}: {exc}")
+            call.clearance = None
+            try:
+                response.close()
+            except Exception:
+                pass
+            return original_send(self, call)
+
+        ClearanceTier.send = send
+        _clearance_patched = True
+        print("[S4] clearance tier patched: a refused clearance now triggers a fresh solve (visible window)")
+    except Exception as exc:
+        print(f"[S4] clearance patch not applied: {type(exc).__name__}: {exc}")
+
+
 patch_planner()
+patch_clearance_tier()
