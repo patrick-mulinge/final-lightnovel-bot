@@ -266,15 +266,18 @@ HANDOFF_GROUP = (os.environ.get("HANDOFF_GROUP") or "@patiorjunrick1").strip() o
 # Only used to read wtrlab chapter_pull counts for /cap and cross-bot limit checks.
 # Optional on final; if unset, chapter-usage lines on /cap show "needs CHAPTER_DATABASE_URL".
 CHAPTER_DATABASE_URL = (os.environ.get("CHAPTER_DATABASE_URL") or "").strip()
-# TEST_BOT=1 is the standalone trial. It must use its own schema and must not
-# open the shared chapter database, even if those variables leaked in from
+# TEST_BOT=1 is the standalone trial. It uses its own copies of every table
+# (live name prefixed with DB_TABLE_PREFIX, e.g. tasks -> s4t_tasks) and must
+# not open the shared chapter database, even if those variables leaked in from
 # another process on the same machine.
 TEST_BOT = os.environ.get("TEST_BOT", "").strip().lower() in ("1", "true", "yes", "on")
-DB_SCHEMA = (os.environ.get("DB_SCHEMA") or "").strip()
+DB_TABLE_PREFIX = (os.environ.get("DB_TABLE_PREFIX") or "").strip()
 if TEST_BOT:
     CHAPTER_DATABASE_URL = ""
-    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,62}", DB_SCHEMA):
-        raise SystemExit("TEST_BOT=1 requires DB_SCHEMA, for example s4test. Refusing to start.")
+    if not re.fullmatch(r"[a-z][a-z0-9_]{0,20}_", DB_TABLE_PREFIX):
+        raise SystemExit("TEST_BOT=1 requires DB_TABLE_PREFIX ending in _, for example s4t_. Refusing to start.")
+else:
+    DB_TABLE_PREFIX = ""
 WTR_PREMIUM_CHAPTERS_PER_DAY = int(os.environ.get("WTR_PREMIUM_CHAPTERS_PER_DAY", "1000") or "1000")
 WTR_PREMIUM_TASKS_PER_DAY = int(os.environ.get("WTR_PREMIUM_TASKS_PER_DAY", "3") or "3")
 
@@ -329,6 +332,22 @@ DEFAULT_SOURCE_DIRECTORY = [
 ]
 #SERVER_ID = "s4"
 SERVER_ID = os.getenv("SERVER_ID")
+# Workers that pick other servers' failed tasks. Each should run its own
+# headed browser on its own VPS. Telegram polling, the local-API controller and
+# the search probe stay s4-only (two pollers on one token would break the bot).
+RETRY_SERVERS = {x.strip() for x in (os.environ.get("RETRY_SERVERS") or "s4,s5").split(",") if x.strip()}
+IS_RETRY_WORKER = SERVER_ID in RETRY_SERVERS
+# Retry workers (s4, s5) only take work that failed elsewhere. In TEST_BOT mode
+# there are no Docker workers on the test tables, so default to off there.
+_ro = (os.environ.get("RETRY_ONLY") or "").strip().lower()
+RETRY_ONLY = IS_RETRY_WORKER and (_ro in ("1", "true", "yes", "on") if _ro else not TEST_BOT)
+# Previews: retry-only workers claim only scans that failed elsewhere and were handed to them.
+PREVIEW_CLAIM_SQL = (
+    "AND retry_server_id = %s" if RETRY_ONLY else "AND (retry_server_id IS NULL OR retry_server_id = %s)"
+)
+# Pending tasks: retry-only workers take only user-requested retries assigned to them.
+TASK_RETRY_ONLY_SQL = "AND t.is_user_retry" if RETRY_ONLY else ""
+
 if not SERVER_ID:
     SERVER_ID = f"worker_{os.getpid()}"  # unique per process
 
@@ -376,9 +395,38 @@ DB_PORT = int(os.environ.get("DB_PORT") or "29301")
 DB_NAME = (os.environ.get("DB_NAME") or "_4f9e4d342580").strip()
 DB_USER = (os.environ.get("DB_USER") or "_c676b0c0215f5654").strip()
 DB_PASSWORD = (os.environ.get("DB_PASSWORD") or "").strip()
-_schema_announced = False
+_prefix_announced = False
+
+# Every table this bot owns. In test mode each is renamed on the fly.
+_DB_TABLES = (
+    "bot_settings", "cf_protected_sites", "pending_uploads", "preview_requests", "search_requests",
+    "search_source_health", "search_test_reports", "servers", "site_rules",
+    "source_directory", "tasks", "user_controls", "user_retry_slots",
+    "user_settings", "wtrlab_config", "wtrlab_premium", "wtrlab_tasks",
+    "wtrlab_user_bans", "wtrlab_user_limits",
+)
+_TABLE_RE = re.compile(r"(?<![\w.\"])(" + "|".join(sorted(_DB_TABLES, key=len, reverse=True)) + r")(?![\w\"])")
+_INDEX_RE = re.compile(r"(CREATE\s+(?:UNIQUE\s+)?INDEX\s+(?:IF\s+NOT\s+EXISTS\s+)?)([A-Za-z_]\w*)", re.I)
+_LITERAL_RE = re.compile(r"('(?:[^']|'')*')")
+
+def _prefix_sql(query):
+    """Test mode only: point SQL at s4t_* tables. String literals are left alone."""
+    if not DB_TABLE_PREFIX or not isinstance(query, str):
+        return query
+    parts = _LITERAL_RE.split(query)
+    for i in range(0, len(parts), 2):          # even parts are outside quotes
+        part = _INDEX_RE.sub(lambda m: m.group(1) + DB_TABLE_PREFIX + m.group(2), parts[i])
+        parts[i] = _TABLE_RE.sub(lambda m: DB_TABLE_PREFIX + m.group(1), part)
+    return "".join(parts)
+
+class _PrefixCursor(RealDictCursor):
+    def execute(self, query, vars=None):
+        return super().execute(_prefix_sql(query), vars)
+    def executemany(self, query, vars_list):
+        return super().executemany(_prefix_sql(query), vars_list)
 
 def get_db_connection():
+    global _prefix_announced
     try:
         conn = psycopg2.connect(
             host=DB_HOST,
@@ -386,27 +434,19 @@ def get_db_connection():
             database=DB_NAME,
             user=DB_USER,
             password=DB_PASSWORD,
-            cursor_factory=RealDictCursor,
+            cursor_factory=_PrefixCursor if DB_TABLE_PREFIX else RealDictCursor,
             sslmode="require",
             connect_timeout=10,
             options="-c statement_timeout=15000 -c lock_timeout=10000 -c idle_in_transaction_session_timeout=30000"
         )
-        if DB_SCHEMA:
-            # Own schema only. No public fallback, so a missing test table
-            # errors instead of reading the live bot's tasks or scans.
-            with conn.cursor() as cur:
-                cur.execute(f"CREATE SCHEMA IF NOT EXISTS {DB_SCHEMA}")
-                cur.execute(f"SET search_path TO {DB_SCHEMA}")
-            conn.commit()
-            global _schema_announced
-            if not _schema_announced:
-                print(f"[DB] TEST schema {DB_SCHEMA} only. Live tables are not visible.")
-                _schema_announced = True
+        if DB_TABLE_PREFIX and not _prefix_announced:
+            print(f"[DB] TEST mode: tables are {DB_TABLE_PREFIX}* only. Live tables are not touched.")
+            _prefix_announced = True
         return conn
     except Exception as e:
         print(f"[DB ERROR] Could not connect: {e}")
         return None
-    
+
 def setup_tasks_table():
     conn = get_db_connection()
     if not conn:
@@ -1237,6 +1277,135 @@ def user_has_running_task_on_site(user_id: int, domain: str) -> bool:
         conn.close()
 
 
+# ---------------------- CLOUDFLARE-PROTECTED SITES ----------------------
+# Sites whose scan keeps failing on a bot check are remembered here, so later
+# requests skip straight to entering the range instead of waiting for a scan
+# that will fail. Entries expire after CF_SKIP_TTL_DAYS and are cleared when a
+# scan succeeds.
+CF_SKIP_TTL_DAYS = int(os.environ.get("CF_SKIP_TTL_DAYS", "7") or "7")
+_CF_ANY_RE = re.compile(
+    r"challenge|bot fight|bot management|scored as automated|turnstile|captcha|beyond every configured tier", re.I
+)
+# Layers a browser window cannot clear. A plain L9 "managed challenge" is NOT here:
+# the s4/s5 browser does clear those, so a search error of that kind is not enough.
+_CF_HARD_RE = re.compile(r"bot fight|bot management|scored as automated|beyond every configured tier", re.I)
+_cf_table_ready = False
+_cf_cache = {}
+
+
+def cf_error_kind(text):
+    """None, 'challenge' (any bot check) or 'hard' (one a browser window cannot clear)."""
+    text = str(text or "")
+    if _CF_HARD_RE.search(text):
+        return "hard"
+    if _CF_ANY_RE.search(text):
+        return "challenge"
+    return None
+
+
+def _ensure_cf_table(conn):
+    global _cf_table_ready
+    if _cf_table_ready:
+        return
+    with conn.cursor() as cur:
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS cf_protected_sites (
+                domain TEXT PRIMARY KEY,
+                layer TEXT,
+                source TEXT,
+                hits INT DEFAULT 1,
+                first_seen TIMESTAMP DEFAULT NOW(),
+                last_seen TIMESTAMP DEFAULT NOW()
+            )
+        """)
+    conn.commit()
+    _cf_table_ready = True
+
+
+def mark_cf_protected(url, error_text, source):
+    domain = normalize_site_domain(url)
+    kind = cf_error_kind(error_text)
+    if not domain or not kind:
+        return
+    conn = get_db_connection()
+    if not conn:
+        return
+    try:
+        _ensure_cf_table(conn)
+        layer = (re.search(r"\bL\d{1,2}\b[^:\[]{0,40}", str(error_text)) or [kind])[0].strip()
+        with conn.cursor() as cur:
+            cur.execute("""
+                INSERT INTO cf_protected_sites (domain, layer, source)
+                VALUES (%s, %s, %s)
+                ON CONFLICT (domain) DO UPDATE SET
+                    hits = cf_protected_sites.hits + 1,
+                    layer = EXCLUDED.layer,
+                    source = EXCLUDED.source,
+                    last_seen = NOW()
+            """, (domain, layer[:60], source))
+        conn.commit()
+        _cf_cache.pop(domain, None)
+        print(f"[CF] {domain} marked as protected ({layer}, from {source}); scans are skipped for {CF_SKIP_TTL_DAYS} days")
+    except Exception as e:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        print(f"[CF] could not record {domain}: {e}")
+    finally:
+        conn.close()
+
+
+def clear_cf_protected(url):
+    domain = normalize_site_domain(url)
+    if not domain:
+        return
+    conn = get_db_connection()
+    if not conn:
+        return
+    try:
+        _ensure_cf_table(conn)
+        with conn.cursor() as cur:
+            cur.execute("DELETE FROM cf_protected_sites WHERE domain = %s", (domain,))
+            removed = cur.rowcount
+        conn.commit()
+        _cf_cache.pop(domain, None)
+        if removed:
+            print(f"[CF] {domain} scanned fine, removed from the protected list")
+    except Exception as e:
+        print(f"[CF] could not clear {domain}: {e}")
+    finally:
+        conn.close()
+
+
+def is_cf_protected(url):
+    domain = normalize_site_domain(url)
+    if not domain:
+        return False
+    cached = _cf_cache.get(domain)
+    if cached and time.time() - cached[0] < 60:
+        return cached[1]
+    conn = get_db_connection()
+    if not conn:
+        return False
+    try:
+        _ensure_cf_table(conn)
+        with conn.cursor() as cur:
+            cur.execute("""
+                SELECT 1 FROM cf_protected_sites
+                WHERE domain = %s AND last_seen > NOW() - make_interval(days => %s)
+            """, (domain, CF_SKIP_TTL_DAYS))
+            flagged = cur.fetchone() is not None
+        conn.commit()
+        _cf_cache[domain] = (time.time(), flagged)
+        return flagged
+    except Exception as e:
+        print(f"[CF] lookup failed: {e}")
+        return False
+    finally:
+        conn.close()
+
+
 def find_banned_site(url: str):
     conn = get_db_connection()
     if not conn:
@@ -1603,13 +1772,17 @@ def _v4():
             ctx.sources.rejected = _NeverReject()
         except Exception as e:
             print(f"[V4 INIT WARNING] Could not patch ctx.sources.rejected: {e}")
-        if os.environ.get("LNCRAWL_S4") == "1" or SERVER_ID == "s4":
+        if os.environ.get("LNCRAWL_S4") == "1" or IS_RETRY_WORKER:
             try:
                 import s4_browser
                 s4_browser.set_notifier(
                     lambda chat_id, text, user_id: send_task_message(
                         chat_id, text, user_id, is_final=True
                     )
+                )
+                s4_browser.set_messaging(
+                    lambda chat, text: safe_send_message(chat, text),
+                    lambda chat, mid, text, delay=120: edit_and_autodelete(chat, mid, text, delay=delay),
                 )
                 print("[S4] challenge notifier installed")
             except Exception as e:
@@ -2392,7 +2565,7 @@ def request_preview(url, version, user_id, chat_id, username=None, first_name=No
     if not conn:
         return None
     try:
-        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+        with conn.cursor() as cur:
             cur.execute("""
                 INSERT INTO preview_requests (user_id, chat_id, username, first_name, last_name, url, version)
                 VALUES (%s, %s, %s, %s, %s, %s, %s) RETURNING id
@@ -2455,7 +2628,7 @@ def wait_for_preview(pid, timeout=7200, cancel_event=None):
         if conn:
             consecutive_db_failures = 0
             try:
-                with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                with conn.cursor() as cur:
                     cur.execute("SELECT * FROM preview_requests WHERE id=%s", (pid,))
                     row = cur.fetchone()
             finally:
@@ -2540,12 +2713,12 @@ def process_preview_loop():
             time.sleep(2)
             continue
         try:
-            with conn.cursor(cursor_factory=RealDictCursor) as cur:
-                cur.execute("""
+            with conn.cursor() as cur:
+                cur.execute(f"""
                     SELECT * FROM preview_requests
                     WHERE status = 'pending'
                       AND version = %s
-                      AND (retry_server_id IS NULL OR retry_server_id = %s)
+                      {PREVIEW_CLAIM_SQL}
                     ORDER BY id ASC
                     LIMIT 1
                     FOR UPDATE SKIP LOCKED;
@@ -2556,13 +2729,13 @@ def process_preview_loop():
                     time.sleep(1.0)
                     continue
 
-                cur.execute("""
+                cur.execute(f"""
                     UPDATE preview_requests
                     SET server_id = %s, run_id = %s, status = 'processing'
                     WHERE id = %s
                       AND status = 'pending'
                       AND server_id IS NULL
-                      AND (retry_server_id IS NULL OR retry_server_id = %s)
+                      {PREVIEW_CLAIM_SQL}
                     RETURNING *;
                 """, (SERVER_ID, RUN_ID, req['id'], SERVER_ID))
                 req = cur.fetchone()
@@ -2601,6 +2774,7 @@ def process_preview_loop():
                           AND (novel_title IS NULL OR novel_title = '' OR total_chapters IS NULL)
                     """, (novel.title, novel.chapter_count, req['url']))
                     conn.commit()
+                clear_cf_protected(req['url'])
                 print(
                     f"[PREVIEW DONE] pid={req['id']} title={novel.title!r} "
                     f"chapters={novel.chapter_count} url={req['url']}"
@@ -2639,6 +2813,7 @@ def process_preview_loop():
                         """, (error_text, req['id']))
                         conn.commit()
                     print(f"[PREVIEW] ID {req['id']} failed on {SERVER_ID}: {error_text}")
+                    mark_cf_protected(req['url'], error_text, "scan")
                     continue
 
                 retry_count = (req.get('retry_count') or 0) + 1
@@ -2700,7 +2875,7 @@ def reap_orphaned_previews():
         conn = get_db_connection()
         if conn:
             try:
-                with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                with conn.cursor() as cur:
                     cur.execute("""
                         SELECT p.id
                         FROM preview_requests p
@@ -3363,6 +3538,8 @@ def _perform_search_with_progress(query, sources, limit, concurrency, timeout, o
             result = search_job(source, q, sig, tmo)
         except Exception as e:
             outcomes[source.url] = _classify_search_error(e)
+            if cf_error_kind(f"{type(e).__name__}: {e}") == "hard":
+                threading.Thread(target=mark_cf_protected, args=(source.url, f"{e}", "probe"), daemon=True).start()
             timings[source.url] = {
                 "start": began, "end": time.time() - t0, "status": outcomes[source.url],
                 "error": f"{type(e).__name__}: {str(e)[:120]}", "count": 0, "items": [],
@@ -5920,7 +6097,7 @@ if SERVER_ID == "s4":
             return
 
         try:
-            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            with conn.cursor() as cur:
                 cur.execute("""
                     SELECT
                         id,
@@ -6376,7 +6553,7 @@ if SERVER_ID == "s4":
             return
 
         try:
-            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            with conn.cursor() as cur:
                 cur.execute("""
                     SELECT id, user_id, url, chapter_range, status, server_id,
                            crawler_version, novel_title, created_at, last_progress_at,
@@ -6443,7 +6620,7 @@ if SERVER_ID == "s4":
             return
 
         try:
-            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            with conn.cursor() as cur:
                 cur.execute("""
                     SELECT id, url, chapter_range, novel_title, total_chapters,
                            server_id, crawler_version, created_at, last_progress_at,
@@ -6578,7 +6755,7 @@ if SERVER_ID == "s4":
             return False, "⚠️ Database error. Try again."
 
         try:
-            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            with conn.cursor() as cur:
                 # Lock on the requester so concurrent /retry from same user serialize.
                 cur.execute("SELECT pg_advisory_xact_lock(%s);", (user_id,))
                 cur.execute(
@@ -7945,6 +8122,16 @@ if SERVER_ID == "s4":
         # v3 is retired: every source is handled by v4.
         version = force_v4(version)
 
+        if is_cf_protected(url):
+            send_temp_message(
+                chat_id,
+                "⚠️ This site is protected by Cloudflare, so a scan would most likely fail. "
+                "Skipping the scan. Enter the chapters you want.",
+                user_id,
+            )
+            prompt_manual_range(message, chat_id, user_id, url, version, requester=requester)
+            return
+
         pid = request_preview(
             url, version, user_id, chat_id,
             username=requester.username,
@@ -8701,7 +8888,7 @@ if SERVER_ID == "s4":
             return
 
         try:
-            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            with conn.cursor() as cur:
                 cur.execute("SELECT server_id, last_heartbeat, status FROM servers ORDER BY server_id")
                 servers = cur.fetchall()
                 if not servers:
@@ -9162,7 +9349,7 @@ def process_tasks_loop(generation):
                 time.sleep(5)
                 continue
 
-            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            with conn.cursor() as cur:
                 task = None
 
                 # Serialise the "pick + mark running" step across all workers, so two
@@ -9170,8 +9357,8 @@ def process_tasks_loop(generation):
                 # before either one has been marked as running. Released on commit.
                 cur.execute("SELECT pg_advisory_xact_lock(%s)", (LIMITSITE_PICK_LOCK_KEY,))
 
-                if SERVER_ID == "s4":
-                    # 1️⃣ s4 tries to pick a failed task from other servers first
+                if IS_RETRY_WORKER:
+                    # 1️⃣ retry workers (s4, s5) try to pick a failed task from other servers first
                     cur.execute(f"""
                         SELECT t.*
                         FROM tasks AS t
@@ -9207,6 +9394,7 @@ def process_tasks_loop(generation):
                           AND t.crawler_version = %s
                           AND (NOT t.is_user_retry OR t.retry_server_id = %s)
                           AND (t.is_user_retry OR t.server_id IS NULL OR t.server_id != %s)
+                          {TASK_RETRY_ONLY_SQL}
                           {limited_site_block_sql("t")}
                           {task_hold_guard_sql("t")}
                         ORDER BY
@@ -9398,7 +9586,7 @@ def crawl_task(task):
         try:
             conn = get_db_connection()
             if conn:
-                with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                with conn.cursor() as cur:
                     cur.execute(
                         "UPDATE tasks SET total_chapters=%s, last_progress_at=NOW() WHERE id=%s RETURNING novel_title",
                         (total, task_id),
@@ -9497,7 +9685,7 @@ def crawl_task(task):
             conn = get_db_connection()
             if conn:
                 try:
-                    with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                    with conn.cursor() as cur:
                         cur.execute(
                             "SELECT status, novel_title, total_chapters FROM tasks WHERE id=%s",
                             (task_id,),
@@ -10609,7 +10797,7 @@ def cleanup_expired_retry_cache():
     if not conn:
         return
     try:
-        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+        with conn.cursor() as cur:
             cur.execute("""
                 SELECT id, url, cache_novel_id
                 FROM tasks
@@ -10745,7 +10933,7 @@ def reap_orphaned_tasks():
                 conn = get_db_connection()
                 if conn:
                     try:
-                        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                        with conn.cursor() as cur:
                             cur.execute(
                                 """
                                 SELECT id, chat_id, user_id, last_progress_at
@@ -10828,7 +11016,7 @@ def reap_orphaned_tasks():
         conn = get_db_connection()
         if conn:
             try:
-                with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                with conn.cursor() as cur:
                     cur.execute("""
                         SELECT t.id, t.chat_id, t.user_id
                         FROM tasks t
@@ -10899,7 +11087,7 @@ def check_dead_servers(timeout_seconds=15):
         conn = get_db_connection()
         if conn:
             try:
-                with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                with conn.cursor() as cur:
                     cur.execute("""
                         SELECT server_id, last_heartbeat, status
                         FROM servers
@@ -11147,7 +11335,27 @@ if LOCAL_BOT_API_URL:
 # ---------------------- RUN BOT ----------------------
 if SERVER_ID == "s4":
     print("[MODE] s4 – polling enabled")
-    bot.infinity_polling(skip_pending=True)  # drop messages sent while the bot was down
+    # The controller thread decides local vs cloud only after its first 30s-loop
+    # pass starts. If the stored mode is already "local", the cloud API answers
+    # "Logged out", so apply it now before the first poll.
+    if LOCAL_BOT_API_URL:
+        try:
+            if _api_setting_get(API_MODE_KEY, "") == "local":
+                for _ in range(10):
+                    if check_local_bot_api_health():
+                        _apply_api_url(True, "(stored mode, before polling)")
+                        break
+                    time.sleep(3)
+        except Exception as _e:
+            print(f"[LOCAL BOT API] startup mode check: {_e}")
+    _skip = True
+    while True:
+        try:
+            bot.infinity_polling(skip_pending=_skip)  # drop messages sent while the bot was down
+        except Exception as _e:
+            print(f"[POLLING] stopped: {_e}. Retrying in 10s")
+            time.sleep(10)
+        _skip = False
 
 else:
     print(f"[MODE] {SERVER_ID} – worker only (no polling)")

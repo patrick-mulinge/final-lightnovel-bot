@@ -11,6 +11,7 @@ import asyncio
 import json
 import os
 import re
+import secrets
 import shutil
 import socket
 import subprocess
@@ -24,11 +25,72 @@ _job: dict[str, Any] = {}
 _notifier: Optional[Callable[..., None]] = None
 _cfsolve_tried: dict[str, float] = {}
 _wrapped_ids: set[int] = set()
+_headless_ok: dict[str, float] = {}
+_headed_at: dict[str, float] = {}
 
 
 def set_notifier(fn: Callable[..., None]) -> None:
     global _notifier
     _notifier = fn
+
+
+_poster: Optional[Callable[..., Any]] = None
+_retirer: Optional[Callable[..., Any]] = None
+
+
+def set_messaging(post: Callable[..., Any], retire: Callable[..., Any]) -> None:
+    """post(chat_id, text) -> message or None.
+    retire(chat_id, message_id, text, delay) edits the message and deletes it after *delay* seconds."""
+    global _poster, _retirer
+    _poster, _retirer = post, retire
+
+
+def _mins(seconds: float) -> str:
+    m = max(1, round(float(seconds) / 60))
+    return f"{m} minute{'s' if m != 1 else ''}"
+
+
+def _help_chat() -> str:
+    """Group that is asked to help with a check. Empty = off ('off' or unset)."""
+    value = (os.environ.get("SOLVE_HELP_CHAT") or "").strip()
+    return "" if value.lower() in ("", "off", "none", "no", "0") else value
+
+
+def _site_name() -> str:
+    with _lock:
+        url = _job.get("url") or ""
+    return urllib.parse.urlsplit(url).hostname or "a novel site"
+
+
+def _post_help(link: str, timeout: float = 300.0) -> Optional[Any]:
+    chat, post = _help_chat(), _poster
+    if not chat or not post:
+        return None
+    try:
+        return post(
+            chat,
+            f"🛡 Help needed: a Cloudflare check is blocking a download from {_site_name()}.\n\n"
+            "If you have a minute: open the link, wait for the page to load and tick the box if one "
+            "appears. The window closes by itself. Please don't type anything or open other sites.\n\n"
+            f"{link}\n\n"
+            f"The link is live for {_mins(timeout)} and stops as soon as the check is done. "
+            "If nobody solves it in that time, the download will most likely fail. "
+            "If the box doesn't show, try it on a computer.",
+        )
+    except Exception as exc:
+        print(f"[S4] could not post to {chat}: {exc}")
+        return None
+
+
+def _retire(msg: Any, text: str, delay: int = 120) -> None:
+    """Replace a link message with a short note (the link is dead anyway) and delete it later."""
+    retire = _retirer
+    if not msg or not retire:
+        return
+    try:
+        retire(msg.chat.id, msg.message_id, text, delay)
+    except Exception as exc:
+        print(f"[S4] could not tidy a message: {exc}")
 
 
 def set_job(chat_id, user_id, task_id=None, url: str = "") -> None:
@@ -47,17 +109,18 @@ def clear_job() -> None:
         _job.clear()
 
 
-def _notify(text: str) -> None:
+def _notify(text: str) -> Optional[Any]:
     print(f"[S4] {text}")
     fn = _notifier
     with _lock:
         job = dict(_job)
     if not fn or not job.get("chat_id"):
-        return
+        return None
     try:
-        fn(job["chat_id"], text, job.get("user_id"))
+        return fn(job["chat_id"], text, job.get("user_id"))
     except Exception as exc:
         print(f"[S4] notify failed: {exc}")
+        return None
 
 
 def _env_flag(name: str, default: str = "1") -> bool:
@@ -79,65 +142,182 @@ def _origin(url: str) -> str:
         return url
 
 
-class _RemoteLink:
+class _Tunnel:
+    """One quick tunnel that outlives bot restarts.
+
+    cloudflared is started detached and its URL is saved in data/tunnel.json.
+    On every call we reuse it if the process is alive AND the URL answers; if
+    not, we start a new one. Quick tunnels have no expiry but no uptime
+    guarantee either, hence the health check. HTTP 429 means the VPS IP is
+    rate-limited, so we back off instead of hammering.
+    """
+
     def __init__(self) -> None:
-        self.proc: Optional[subprocess.Popen] = None
+        self.lock = threading.Lock()
+        self.blocked_until = 0.0
+
+    @staticmethod
+    def _state_path() -> str:
+        return os.path.join(os.path.dirname(_token_file()), "tunnel.json")
+
+    def _load(self) -> dict:
+        try:
+            with open(self._state_path(), encoding="utf-8") as fh:
+                return json.load(fh)
+        except Exception:
+            return {}
+
+    @staticmethod
+    def _pid_is_cloudflared(pid: int) -> bool:
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as fh:
+                return b"cloudflared" in fh.read()
+        except Exception:
+            return False
+
+    @staticmethod
+    def _answers(url: str) -> bool:
+        import urllib.error
+        import urllib.request
+
+        try:
+            with urllib.request.urlopen(url.rstrip("/") + "/vnc.html", timeout=10) as resp:
+                return resp.status < 500
+        except urllib.error.HTTPError as exc:
+            return exc.code < 500          # 530 / 1033 = tunnel gone
+        except Exception:
+            return False
+
+    def _kill(self, pid: int) -> None:
+        try:
+            os.kill(pid, 15)
+        except Exception:
+            pass
+
+    def ensure(self) -> Optional[str]:
+        with self.lock:
+            state = self._load()
+            pid, url = int(state.get("pid") or 0), state.get("url")
+            novnc = int(os.environ.get("NOVNC_PORT", "6081") or "6081")
+            if pid and url and state.get("port") == novnc and self._pid_is_cloudflared(pid):
+                if self._answers(url):
+                    return url
+                print(f"[S4] tunnel {url} stopped answering, replacing it")
+                self._kill(pid)
+            if time.time() < self.blocked_until:
+                print(f"[S4] tunnel rate-limited, next try in {int(self.blocked_until - time.time())}s")
+                return None
+            cloudflared = shutil.which(os.environ.get("CLOUDFLARED_BIN", "cloudflared"))
+            if not cloudflared:
+                print("[S4] cloudflared not found")
+                return None
+            log_path = os.path.join(os.path.expanduser("~"), "cloudflared-s4.log")
+            wait = float(os.environ.get("TUNNEL_WAIT", "45") or "45")
+            try:
+                offset = os.path.getsize(log_path)
+            except OSError:
+                offset = 0
+            with open(log_path, "ab") as logfh:
+                logfh.write(f"\n--- start {time.strftime('%Y-%m-%d %H:%M:%S')} ---\n".encode())
+                logfh.flush()
+                offset = logfh.tell()
+                proc = subprocess.Popen(
+                    [cloudflared, "tunnel", "--no-autoupdate", "--url", f"http://127.0.0.1:{novnc}"],
+                    stdout=logfh,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,   # survives a bot restart
+                )
+            deadline = time.time() + wait
+            found = ""
+            text = ""
+            while time.time() < deadline:
+                try:
+                    with open(log_path, "rb") as fh:
+                        fh.seek(offset)
+                        text = fh.read().decode("utf-8", "replace")
+                except OSError:
+                    text = ""
+                match = re.search(r"https://[a-z0-9-]+\.trycloudflare\.com", text)
+                if match:
+                    found = match.group(0)
+                    break
+                if proc.poll() is not None:
+                    break
+                time.sleep(0.5)
+            if found:
+                time.sleep(2)
+                os.makedirs(os.path.dirname(self._state_path()), exist_ok=True)
+                with open(self._state_path(), "w", encoding="utf-8") as fh:
+                    json.dump({"pid": proc.pid, "url": found, "port": novnc}, fh)
+                print(f"[S4] tunnel up: {found}")
+                return found
+            limited = "429" in text
+            self._kill(proc.pid)
+            if limited:
+                self.blocked_until = time.time() + 180
+            print(f"[S4] tunnel failed ({'HTTP 429 rate limit, waiting 3 min' if limited else 'no URL'}). Last output:")
+            for line in (text.strip().splitlines()[-6:] or ["(no output)"]):
+                print(f"[S4]   {line[:200]}")
+            return None
+
+
+_tunnel = _Tunnel()
+_TOKEN_FILE_LOCK = threading.Lock()
+
+
+def _token_file() -> str:
+    return os.environ.get("SOLVE_TOKEN_FILE") or os.path.join(os.getcwd(), "data", "solve-tokens.txt")
+
+
+def _write_tokens(tokens: dict[str, str]) -> None:
+    path = _token_file()
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        for tok, target in tokens.items():
+            fh.write(f"{tok}: {target}\n")
+    os.replace(tmp, path)
+
+
+_active_tokens: dict[str, str] = {}
+
+
+class _RemoteLink:
+    """A single-use link: random token in the URL, valid only while this solve runs."""
+
+    def __init__(self) -> None:
+        self.token: Optional[str] = None
         self.url: Optional[str] = None
 
     def start(self) -> Optional[str]:
         novnc = int(os.environ.get("NOVNC_PORT", "6081") or "6081")
+        vnc = int(os.environ.get("VNC_PORT", "5902") or "5902")
         if not _port_open(novnc):
             print(f"[S4] noVNC is not listening on 127.0.0.1:{novnc}")
             return None
-        cloudflared = shutil.which(os.environ.get("CLOUDFLARED_BIN", "cloudflared"))
-        if not cloudflared:
-            print("[S4] cloudflared not found")
+        base = _tunnel.ensure()
+        if not base:
             return None
-        self.proc = subprocess.Popen(
-            [cloudflared, "tunnel", "--no-autoupdate", "--url", f"http://127.0.0.1:{novnc}"],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            bufsize=1,
+        self.token = secrets.token_urlsafe(18)
+        with _TOKEN_FILE_LOCK:
+            _active_tokens[self.token] = f"127.0.0.1:{vnc}"
+            _write_tokens(_active_tokens)
+        self.url = (
+            f"{base}/vnc.html?autoconnect=true&resize=scale&reconnect=true"
+            f"&path=websockify%3Ftoken%3D{self.token}"
         )
-        found: list[str] = []
-
-        def reader() -> None:
-            try:
-                assert self.proc and self.proc.stdout
-                for line in self.proc.stdout:
-                    match = re.search(r"https://[a-z0-9-]+\.trycloudflare\.com", line)
-                    if match:
-                        found.append(match.group(0))
-                        return
-            except Exception:
-                return
-
-        threading.Thread(target=reader, daemon=True).start()
-        deadline = time.time() + 30
-        while time.time() < deadline and not found:
-            if self.proc.poll() is not None:
-                break
-            time.sleep(0.2)
-        if not found:
-            self.stop()
-            print("[S4] cloudflared did not return a URL")
-            return None
-        self.url = f"{found[0]}/vnc.html?autoconnect=true&resize=scale&reconnect=true"
         return self.url
 
     def stop(self) -> None:
-        proc, self.proc = self.proc, None
-        if proc is None or proc.poll() is not None:
+        tok, self.token = self.token, None
+        if not tok:
             return
-        try:
-            proc.terminate()
-            proc.wait(timeout=4)
-        except Exception:
+        with _TOKEN_FILE_LOCK:
+            _active_tokens.pop(tok, None)
             try:
-                proc.kill()
-            except Exception:
-                pass
+                _write_tokens(_active_tokens)
+            except Exception as exc:
+                print(f"[S4] could not revoke solve token: {exc}")
 
 
 def _profile_user_agent(profile_name: str) -> str:
@@ -215,48 +395,115 @@ def wrap(solver):
     orig_attempt = solver._attempt
 
     def solve(url, *, proxy=None, profile_dir=None, timeout=60.0):
+        origin = _origin(url)
         hit = _try_cfsolve(url)
         if hit is not None:
             return hit
         interactive = bool(getattr(solver, "interactive", False))
         mode = getattr(solver, "mode", "headless")
+        now = time.time()
+        # The scraper calls solve() again when a clearance we returned was
+        # rejected on replay ("re-solving on the current identity"). Treat a
+        # second call for the same site within 3 minutes as proof that the
+        # headless result did not hold, and go straight to the visible window.
+        repeat = now - _headless_ok.get(origin, 0) < 180
+        recently_headed = now - _headed_at.get(origin, 0) < 600
+        print(f"[S4] solve {origin} mode={mode} interactive={interactive} repeat={repeat}")
         from scraper.browser import browser_slot
 
         with browser_slot(getattr(solver, "engine", "chromium")), solver._lock:
             if mode == "headless" or not interactive:
+                if mode != "headless":
+                    print("[S4] no display, so no window can open. Check DISPLAY and Xvfb.")
                 return orig_attempt(url, proxy, profile_dir, headless=True, timeout=timeout, show=False)
             if mode == "headed":
                 return _headed(url, proxy, profile_dir, timeout=timeout)
+            if repeat and not recently_headed:
+                print(f"[S4] headless clearance for {origin} was rejected on replay; opening the window")
+                _headed_at[origin] = time.time()
+                return _headed(url, proxy, profile_dir, timeout=300.0)
             try:
                 hidden = orig_attempt(
                     url, proxy, profile_dir, headless=True, timeout=60.0, show=False
                 )
+                print(f"[S4] headless Chrome cleared={getattr(hidden, 'cleared', None)} for {origin}")
                 if hidden.cleared:
+                    _headless_ok[origin] = time.time()
                     return hidden
             except Exception as exc:
                 print(f"[S4] headless attempt failed: {type(exc).__name__}: {exc}")
+            _headed_at[origin] = time.time()
             return _headed(url, proxy, profile_dir, timeout=300.0)
 
     def _headed(url, proxy, profile_dir, *, timeout: float):
         link = _RemoteLink()
         opened = link.start()
+        dm = group = None
         if opened:
-            _notify(
+            dm = _notify(
                 "Cloudflare check needed.\n\n"
-                f"Open this link and complete the check. It closes when the page clears "
-                f"or after {int(timeout)} seconds.\n\n{opened}"
+                "Open this link and complete the check. "
+                f"The link is live for {_mins(timeout)}. If it isn't solved in that time, "
+                f"your download will most likely fail.\n\n{opened}"
             )
+            group = _post_help(opened, timeout)
         else:
             _notify(
                 "Cloudflare check needed, but the remote link did not start. "
                 "The browser is still trying on the server."
             )
+        result = None
         try:
-            return orig_attempt(
+            result = orig_attempt(
                 url, proxy, profile_dir, headless=False, timeout=timeout, show=True
             )
+            return result
         finally:
             link.stop()
+            if getattr(result, "cleared", False):
+                _retire(dm, "✅ Cloudflare check done. Your download is continuing.")
+                _retire(group, "✅ Check done. Thanks to everyone who helped!")
+            else:
+                _retire(dm, "⌛ The Cloudflare check ended without being cleared.")
+                _retire(group, "⌛ That check ended. Thanks for trying!")
 
     solver.solve = solve
     return solver
+
+
+# ---------------------------------------------------------------------------
+# Planner fix: do not promote a layer to "Bot Management" while a stronger tier
+# that also reaches it exists. The upstream rule relabels L12/L13/L9... as L14
+# after 3 failures at the cheap `direct` tier, and L14 is reached only by a paid
+# provider, so the browser tier is never tried even though it covers the original
+# layer. Failures at `direct` say nothing about the browser. Retry workers only.
+# Set S4_PLANNER_PATCH=0 to turn it off.
+# ---------------------------------------------------------------------------
+_planner_patched = False
+
+
+def patch_planner() -> None:
+    global _planner_patched
+    if _planner_patched or os.environ.get("S4_PLANNER_PATCH", "1") == "0":
+        return
+    try:
+        from scraper import planner as _pl
+
+        original = _pl.Planner._promote
+
+        def _promote(self, diagnosis, context, current):
+            layer = diagnosis.layer
+            if layer is not None:
+                for cap in self.ladder(context.exit_reach):
+                    if cap.cost > current.cost and cap.covers(layer):
+                        return None
+            return original(self, diagnosis, context, current)
+
+        _pl.Planner._promote = _promote
+        _planner_patched = True
+        print("[S4] planner patched: the browser tier is tried before a site is written off as Bot Management")
+    except Exception as exc:
+        print(f"[S4] planner patch not applied: {type(exc).__name__}: {exc}")
+
+
+patch_planner()
