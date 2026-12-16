@@ -11,18 +11,36 @@ Site shape (from captured pages):
   The site gives chapters no real titles, only numbers.
 * The ``nts``/``nt`` query tokens on the "next chapter" links are not needed; the
   canonical chapter URL has only ``hash`` and ``ch``.
+* Covers live on a separate CDN host (``img.kfcok.net/covers/<hash>/``) as
+  ``cover.webp`` (full size, ``data-full-cover`` / ``og:image``) and ``cover_thumb.jpg``
+  (the ``<img src>``). The CDN needs no cookies, only a normal browser request with the
+  site as Referer, so covers are fetched directly first (no Cloudflare solve for an
+  image) and through the scraper session only as a fallback.
 """
 
 from __future__ import annotations
 
+import io
+import os
 import re
-from typing import Iterable
+import urllib.request
+from pathlib import Path
+from typing import Iterable, List
 from urllib.parse import parse_qs, urlencode, urlparse
 
 from scraper import PageSoup
 
+from lncrawl.context import ctx
 from lncrawl.core import Chapter, Novel, SearchResult, SoupTemplate
 from lncrawl.exceptions import LNException
+from lncrawl.utils.file_tools import atomic_write
+
+_COVER_URL_RE = re.compile(r"^(https?://[^/]+/covers/[0-9a-f]+/)cover(?:_thumb)?\.\w+(?:\?.*)?$", re.I)
+_BROWSER_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36"
+)
+_MAX_COVER_BYTES = 15 * 1024 * 1024
 
 
 class FucknovelpiaCrawler(SoupTemplate):
@@ -86,12 +104,74 @@ class FucknovelpiaCrawler(SoupTemplate):
     # ------------------------------------------------------------------- novel
 
     def parse_cover(self, soup: PageSoup, novel: Novel) -> None:
+        """Prefer the full-size cover, then the thumbnail, then og:image.
+
+        Placeholder images (``fnp-fallback-cover``) are never used as a cover.
+        """
+        urls: List[str] = []
         tag = soup.select_one(self.novel_cover_selector)
-        src = tag.get("data-full-cover") or tag.get("src")
-        if src:
-            novel.cover_url = self.absolute_url(src)
-            return
+        if tag is not None:
+            urls += [tag.get("data-full-cover"), tag.get("src")]
+        meta = soup.select_one("meta[property='og:image']")
+        if meta is not None:
+            urls.append(meta.get("content"))
+        for src in urls:
+            src = str(src or "").strip()
+            if src and "fnp-fallback-cover" not in src and not src.startswith("data:"):
+                novel.cover_url = self.absolute_url(src)
+                return
         super().parse_cover(soup, novel)
+
+    @staticmethod
+    def _cover_candidates(cover_url: str) -> List[str]:
+        """The given URL first, then the other known size of the same cover."""
+        match = _COVER_URL_RE.match(cover_url or "")
+        if not match:
+            return [cover_url] if cover_url else []
+        base = match.group(1)
+        others = [base + "cover.webp", base + "cover_thumb.jpg"]
+        return [cover_url] + [u for u in others if u != cover_url]
+
+    def _download_image_direct(self, url: str, output_file: Path) -> None:
+        """Plain HTTP fetch with the site as Referer. Saved as JPEG like every other cover."""
+        from PIL import Image
+
+        if output_file.is_file():
+            os.utime(output_file)
+            return
+        referer = str(getattr(self.scraper, "origin", None) or self.base_url[0])
+        request = urllib.request.Request(
+            url,
+            headers={
+                "User-Agent": _BROWSER_UA,
+                "Referer": referer,
+                "Accept": "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
+            },
+        )
+        with urllib.request.urlopen(request, timeout=25) as resp:
+            data = resp.read(_MAX_COVER_BYTES + 1)
+        if not data or len(data) > _MAX_COVER_BYTES:
+            raise LNException(f"Cover has an unusable size ({len(data)} bytes)")
+        img = Image.open(io.BytesIO(data))
+        img.load()
+        if img.mode not in ("L", "RGB", "YCbCr", "RGBX"):
+            img = img.convert("RGBA").convert("RGB") if img.mode == "RGBa" else img.convert("RGB")
+        with atomic_write(output_file) as tmp:
+            img.save(tmp, "JPEG", optimized=True)
+
+    def download_cover(self, cover_url: str, cover_file: Path) -> None:
+        for url in self._cover_candidates(cover_url):
+            # Direct first: it needs no Cloudflare clearance and never opens a solve window.
+            for fetch in (self._download_image_direct, self.download_image):
+                try:
+                    fetch(url, cover_file)
+                    ctx.logger.debug(f"Cover saved: {url} -> {cover_file}")
+                    return
+                except Exception as exc:
+                    ctx.logger.debug(f"Cover attempt failed ({fetch.__name__}): {url}: {exc}")
+        ctx.logger.warn(f"Cover download failed for every size: {cover_url}")
+        # Same end state as before: a generated cover (or an error if that is disabled).
+        super().download_cover("", cover_file)
 
     def parse_authors(self, soup: PageSoup, novel: Novel) -> None:
         super().parse_authors(soup, novel)
