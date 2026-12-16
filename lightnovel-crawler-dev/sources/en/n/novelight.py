@@ -58,7 +58,7 @@ class NoveLightCrawler(SoupTemplate):
         novel.book_id = book_id
         novel.csrf = csrf
 
-        encountered_paid_chapter = False
+        paid_chapters = 0
         chapters_lists = tag.select(self.chapter_list_selector)
         for page in self.taskman.progress_bar(
             reversed(chapters_lists),
@@ -81,12 +81,15 @@ class NoveLightCrawler(SoupTemplate):
 
             chapters_soup = self.scraper.make_soup(data["html"])
             for a in reversed(chapters_soup.select("a[href^='/book/chapter/']")):
+                # Locked (paid) chapters return an empty body, so they are left
+                # out of the list instead of being reported as failed.
                 if a.select_one(".chapter-info .cost"):
-                    encountered_paid_chapter = True
+                    paid_chapters += 1
+                    continue
                 yield a
 
-        if encountered_paid_chapter:
-            logger.warning("Paid chapters are not supported and will be skipped.")
+        if paid_chapters:
+            logger.warning(f"Skipped {paid_chapters} paid chapter(s).")
 
     def download_chapter(self, chapter: Chapter) -> None:
         headers = {
