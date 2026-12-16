@@ -389,12 +389,146 @@ def _try_cfsolve(url: str):
     return SolveResult(cookies=cookies, user_agent=user_agent, expires_at=expires)
 
 
+# ---------------------------------------------------------------------------
+# Chrome launch guard.
+#
+# "the browser exited immediately (status 21 / 0)" means Chrome refused to start
+# because another Chrome process (or a stale lock file) already owns the profile:
+# 21 = profile in use, 0 = the command line was handed to the running instance
+# and the new process exited. stop-s4.sh only stopped main.py, so Chrome children
+# survived restarts and kept the profile. Solves run one at a time under
+# solver._lock, so any Chrome holding our profile at launch time is an orphan.
+# ---------------------------------------------------------------------------
+_launch_failed: dict[str, float] = {}      # origin -> when a window failed to start
+_LAUNCH_COOLDOWN = 90.0
+
+
+def _is_launch_failure(exc: BaseException) -> bool:
+    return "exited immediately" in str(exc)
+
+
+def _profile_roots(profile_dir) -> list[str]:
+    roots = []
+    if profile_dir:
+        roots.append(str(profile_dir))
+    roots.append(os.path.join(os.getcwd(), "data"))
+    lp = os.environ.get("LNCRAWL_DATA_PATH")
+    if lp:
+        roots.append(lp)
+    out = []
+    for r in roots:
+        try:
+            out.append(os.path.realpath(r))
+        except Exception:
+            pass
+    return out
+
+
+def _chrome_procs(roots: list[str]) -> list[tuple[int, str]]:
+    """Chrome processes whose --user-data-dir lies inside one of *roots* (never other apps' Chrome)."""
+    found = []
+    me = os.getpid()
+    try:
+        pids = [p for p in os.listdir("/proc") if p.isdigit()]
+    except OSError:
+        return found
+    for pid in pids:
+        if int(pid) == me:
+            continue
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as fh:
+                args = fh.read().decode("utf-8", "replace").split("\0")
+        except OSError:
+            continue
+        if not args or not re.search(r"(chrome|chromium)", os.path.basename(args[0]), re.I):
+            continue
+        udd = next((a.split("=", 1)[1] for a in args if a.startswith("--user-data-dir=")), "")
+        if not udd:
+            continue
+        try:
+            real = os.path.realpath(udd)
+        except Exception:
+            continue
+        if any(real == r or real.startswith(r + os.sep) for r in roots):
+            found.append((int(pid), udd))
+    return found
+
+
+def _free_profile(profile_dir, *, quiet: bool = True) -> None:
+    """Kill orphan Chrome processes that hold our profile and remove stale Singleton* locks."""
+    roots = _profile_roots(profile_dir)
+    procs = _chrome_procs(roots)
+    if procs:
+        print(f"[S4] stopping {len(procs)} leftover Chrome process(es) that hold the profile")
+        for pid, _ in procs:
+            try:
+                os.kill(pid, 9)
+            except OSError:
+                pass
+        time.sleep(1.0)
+    if _chrome_procs(roots):
+        return                              # something is still alive: do not touch its locks
+    for root in roots:
+        base_depth = root.rstrip(os.sep).count(os.sep)
+        for dirpath, dirnames, filenames in os.walk(root):
+            if dirpath.count(os.sep) - base_depth >= 4:
+                dirnames[:] = []
+            for name in ("SingletonLock", "SingletonSocket", "SingletonCookie"):
+                full = os.path.join(dirpath, name)
+                if os.path.lexists(full):
+                    try:
+                        os.unlink(full)
+                        print(f"[S4] removed stale {full}")
+                    except OSError as exc:
+                        print(f"[S4] could not remove {full}: {exc}")
+
+
+def _diagnose_launch(profile_dir, exc: BaseException) -> None:
+    """One log block that shows WHY Chrome would not start."""
+    print(f"[S4] diag: Chrome launch failed: {exc}")
+    print(f"[S4] diag: DISPLAY={os.environ.get('DISPLAY')!r} profile_dir={profile_dir!r} cwd={os.getcwd()}")
+    for root in _profile_roots(profile_dir):
+        for dirpath, dirnames, filenames in os.walk(root):
+            if dirpath.count(os.sep) - root.rstrip(os.sep).count(os.sep) >= 4:
+                dirnames[:] = []
+            full = os.path.join(dirpath, "SingletonLock")
+            if os.path.lexists(full):
+                try:
+                    print(f"[S4] diag: {full} -> {os.readlink(full)}  (this host: {socket.gethostname()})")
+                except OSError:
+                    pass
+    for pid, udd in _chrome_procs(_profile_roots(profile_dir))[:6]:
+        print(f"[S4] diag: Chrome pid {pid} holds {udd}")
+
+
+def _launch_error(message: str) -> Exception:
+    try:
+        from scraper.wire import ProtocolError
+
+        return ProtocolError(message)
+    except Exception:
+        return RuntimeError(message)
+
+
 def wrap(solver):
     """Return the same solver with cfsolve-first and a remote window hook."""
     if solver is None or id(solver) in _wrapped_ids:
         return solver
     _wrapped_ids.add(id(solver))
-    orig_attempt = solver._attempt
+    raw_attempt = solver._attempt
+
+    def orig_attempt(url, proxy, profile_dir, **kw):
+        """solver._attempt, but frees the profile first and retries once if Chrome exits at launch."""
+        _free_profile(profile_dir)
+        try:
+            return raw_attempt(url, proxy, profile_dir, **kw)
+        except Exception as exc:
+            if not _is_launch_failure(exc):
+                raise
+            _diagnose_launch(profile_dir, exc)
+            _free_profile(profile_dir)
+            time.sleep(1.0)
+            return raw_attempt(url, proxy, profile_dir, **kw)
 
     def solve(url, *, proxy=None, profile_dir=None, timeout=60.0):
         origin = _origin(url)
@@ -442,6 +576,13 @@ def wrap(solver):
             return _headed(url, proxy, profile_dir, timeout=300.0)
 
     def _headed(url, proxy, profile_dir, *, timeout: float):
+        origin = _origin(url)
+        since = time.time() - _launch_failed.get(origin, 0)
+        if since < _LAUNCH_COOLDOWN:
+            # Chrome just failed to start; do not post another link for every chapter.
+            raise _launch_error(
+                f"Chrome could not start a window {int(since)}s ago; not opening another link yet"
+            )
         link = _RemoteLink()
         opened = link.start()
         dm = group = None
@@ -459,16 +600,26 @@ def wrap(solver):
                 "The browser is still trying on the server."
             )
         result = None
+        launch_failed = False
         try:
             result = orig_attempt(
                 url, proxy, profile_dir, headless=False, timeout=timeout, show=True
             )
             return result
+        except Exception as exc:
+            launch_failed = _is_launch_failure(exc)
+            if launch_failed:
+                _launch_failed[origin] = time.time()
+            raise
         finally:
             link.stop()
             if getattr(result, "cleared", False):
                 _retire(dm, "✅ Cloudflare check done. Your download is continuing.")
                 _retire(group, "✅ Check done. Thanks to everyone who helped!")
+            elif launch_failed:
+                _retire(dm, "⚠️ The browser on the server could not start, so there was no check to solve. "
+                            "This is a server problem, not something you did. Retrying shortly.")
+                _retire(group, "⚠️ Sorry, that check could not open. No need to try the link.")
             else:
                 _retire(dm, "⌛ The Cloudflare check ended without being cleared.")
                 _retire(group, "⌛ That check ended. Thanks for trying!")

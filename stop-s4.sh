@@ -15,4 +15,9 @@ if [[ "$1" == "--all" ]]; then
   pkill -f "x0vncserver -display :100" 2>/dev/null
   pkill -f "Xvfb :100" 2>/dev/null
 fi
+# Chrome children outlive main.py and keep the profile locked ("browser exited immediately").
+# Only Chrome whose --user-data-dir is inside this folder; WTR's Chrome is untouched.
+pkill -f "chrome.*--user-data-dir=${DIR}/" 2>/dev/null
+sleep 1
+find "$DIR/data" -maxdepth 4 \( -name SingletonLock -o -name SingletonSocket -o -name SingletonCookie \) -delete 2>/dev/null
 echo "S4 bot stopped. Still running (if any):"; pgrep -af "main.py|Xvfb :100" || echo "  nothing"
