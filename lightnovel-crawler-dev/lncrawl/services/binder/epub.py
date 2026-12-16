@@ -1,5 +1,6 @@
 import logging
 from pathlib import Path
+import re
 import shutil
 from threading import Event
 from typing import Optional
@@ -15,6 +16,19 @@ logger = logging.getLogger(__name__)
 
 STYLE_FILE_NAME = "style.css"
 PROJECT_URL = "https://github.com/lncrawl/lightnovel-crawler"
+
+_IMG_TAG = re.compile(r"<img\b[^>]*>", re.I)
+_IMG_SRC = re.compile(r"""\bsrc\s*=\s*["']([^"']*)["']""", re.I)
+
+
+def _keep_bundled_images(content: str, bundled: set) -> str:
+    """Remove every <img> whose file is not inside this EPUB (images off, or failed)."""
+
+    def keep(match):
+        src = _IMG_SRC.search(match.group(0))
+        return match.group(0) if src and src.group(1) in bundled else ""
+
+    return _IMG_TAG.sub(keep, content or "")
 
 
 def _xml(value) -> str:
@@ -282,6 +296,9 @@ def make_epub(working_dir: Path, artifact: Artifact, signal=Event(), **kwargs) -
     manifest remains in RAM, but the whole novel and all images do not.
     """
     out_file = ctx.files.resolve(artifact.output_file)
+    chapter_ids = kwargs.get("chapter_ids")
+    selected = set(chapter_ids) if chapter_ids is not None else None  # None = everything
+    include_images = kwargs.get("include_images", True)
     tmp_file = working_dir / out_file.name
 
     language = LanguageCode(artifact.language) if artifact.language else None
@@ -306,7 +323,7 @@ def make_epub(working_dir: Path, artifact: Artifact, signal=Event(), **kwargs) -
         chapters_for_volume = []
 
         for chapter in ctx.chapters.list(volume_id=volume.id, language=language):
-            if not chapter.is_available:
+            if not chapter.is_available or (selected is not None and chapter.id not in selected):
                 continue
 
             href = f"chapter_{chapter.serial:05}.xhtml"
@@ -316,11 +333,15 @@ def make_epub(working_dir: Path, artifact: Artifact, signal=Event(), **kwargs) -
         volume_entries.append((volume, chapters_for_volume))
 
     # Keep only image IDs in RAM; image bytes stay on disk until copied.
-    image_entries = [
-        image.id
+    images = [
+        image
         for image in ctx.images.list(novel_id=artifact.novel_id)
-        if image.is_available
+        if include_images
+        and image.is_available
+        and (selected is None or image.chapter_id in selected)
     ]
+    image_entries = [image.id for image in images]
+    bundled = {f"images/{image_id}.jpg" for image_id in image_entries}
 
     has_cover = novel.cover_available
     cover_file = ctx.files.resolve(novel.cover_file) if has_cover else None
@@ -369,7 +390,7 @@ def make_epub(working_dir: Path, artifact: Artifact, signal=Event(), **kwargs) -
                     if signal.is_set():
                         raise AbortedException()
 
-                    if not chapter.is_available:
+                    if not chapter.is_available or (selected is not None and chapter.id not in selected):
                         continue
 
                     if language:
@@ -387,16 +408,13 @@ def make_epub(working_dir: Path, artifact: Artifact, signal=Event(), **kwargs) -
 
                     archive.writestr(
                         f"OEBPS/chapter_{chapter.serial:05}.xhtml",
-                        _chapter_xhtml(chapter, content),
+                        _chapter_xhtml(chapter, _keep_bundled_images(content, bundled)),
                     )
 
             # Images are copied from disk directly into the EPUB ZIP.
-            for image in ctx.images.list(novel_id=artifact.novel_id):
+            for image in images:
                 if signal.is_set():
                     raise AbortedException()
-
-                if not image.is_available:
-                    continue
 
                 image_file = ctx.files.resolve(image.image_file)
                 archive.write(image_file, f"OEBPS/images/{image.id}.jpg")

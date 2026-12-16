@@ -14,6 +14,9 @@ logger = logging.getLogger(__name__)
 
 def make_text(working_dir: Path, artifact: Artifact, signal=Event(), **kwargs) -> None:
     out_file = ctx.files.resolve(artifact.output_file)
+    chapter_ids = kwargs.get("chapter_ids")
+    selected = set(chapter_ids) if chapter_ids is not None else None
+    include_images = kwargs.get("include_images", True)
     tmp_file = working_dir / out_file.name
 
     language = LanguageCode(artifact.language) if artifact.language else None
@@ -29,6 +32,8 @@ def make_text(working_dir: Path, artifact: Artifact, signal=Event(), **kwargs) -
             if signal.is_set():
                 raise AbortedException()
             for chapter in ctx.chapters.list(volume_id=volume.id, language=language):
+                if selected is not None and chapter.id not in selected:
+                    continue
                 content: str = ""
                 if language:
                     translation = ctx.chapters.get_chapter_translation(chapter, language)
@@ -45,7 +50,11 @@ def make_text(working_dir: Path, artifact: Artifact, signal=Event(), **kwargs) -
         if signal.is_set():
             raise AbortedException()
         for image in ctx.images.list(novel_id=artifact.novel_id):
-            if image.is_available:
+            if (
+                include_images
+                and image.is_available
+                and (selected is None or image.chapter_id in selected)
+            ):
                 img_data = ctx.files.load(image.image_file)
                 zipf.writestr(f"images/{image.id}.jpg", img_data)
 

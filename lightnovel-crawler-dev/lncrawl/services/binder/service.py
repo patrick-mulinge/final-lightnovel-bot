@@ -69,6 +69,8 @@ class BinderService:
         language: Optional[LanguageCode] = None,
         volume: Optional[int] = None,
         signal=Event(),
+        chapter_ids=None,
+        include_images: bool = True,
     ) -> Artifact:
         make = archive_maker[format]
         if not callable(make):
@@ -92,12 +94,23 @@ class BinderService:
             volume=volume,
             file_name=file_name,
         )
+        if chapter_ids is not None:
+            # Own folder per build: two users asking for different ranges of the
+            # same novel must not overwrite each other's file.
+            artifact.file_name = f"{artifact.id}/{file_name}"
 
         working_dir = ctx.config.app.app_dir / "tmp" / artifact.id
         try:
             shutil.rmtree(working_dir, True)
             working_dir.mkdir(parents=True)
-            make(working_dir, signal=signal, artifact=artifact, epub=epub)
+            make(
+                working_dir,
+                signal=signal,
+                artifact=artifact,
+                epub=epub,
+                chapter_ids=chapter_ids,
+                include_images=include_images,
+            )
             file = ctx.files.resolve(artifact.output_file)
             if file.is_file():
                 artifact.file_size = file.stat().st_size
