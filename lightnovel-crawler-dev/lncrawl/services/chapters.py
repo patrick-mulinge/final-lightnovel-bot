@@ -1,5 +1,6 @@
 from itertools import islice
 from typing import Any, Dict, Iterable, List, NamedTuple, Optional
+from urllib.parse import urlsplit
 
 from sqlalchemy.dialects.postgresql import JSONB
 import sqlmodel as sq
@@ -33,6 +34,12 @@ class EmptyChapter(NamedTuple):
     id: str
     novel_id: str
     serial: int
+
+
+def _page_of(url: str) -> str:
+    """The URL without its domain, so a site changing domains is not a "new page"."""
+    parts = urlsplit(url or "")
+    return f"{parts.path.rstrip('/')}?{parts.query}"
 
 
 class ChapterService:
@@ -376,6 +383,13 @@ class ChapterService:
                     ],
                 )
 
+            # A serial can end up pointing at a different page (a skipped paid chapter
+            # gets unlocked, the site inserts one). The text cached under that serial
+            # belongs to the old page, so drop it and download again.
+            moved = {s for s in to_update if _page_of(existing[s].url) != _page_of(wanted[s].url)}
+            for serial in moved:
+                ctx.files.resolve(existing[serial].content_file).unlink(True)
+
             if to_update:
                 sess.exec(
                     sq.update(Chapter),
@@ -386,8 +400,10 @@ class ChapterService:
                             novel_id=novel_id,
                             url=wanted[s].url,
                             title=wanted[s].title,
-                            is_done=existing[s].is_done,
-                            extra={**existing[s].extra, **wanted[s].get_extras()},
+                            is_done=False if s in moved else existing[s].is_done,
+                            extra=wanted[s].get_extras()
+                            if s in moved
+                            else {**existing[s].extra, **wanted[s].get_extras()},
                             volume_id=vol_id_map.get(wanted[s].volume),
                         ).model_dump()
                         for s in to_update
