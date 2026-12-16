@@ -1963,12 +1963,17 @@ def _crawl_v4_with_progress_impl(
         except Exception as e:
             print(f"[ON_NOVEL_ID] {e}")
 
-    # The cover has already been discovered. Ignore only chapter illustrations.
+    # Image settings only decide what THIS file contains. The chapter cache is shared
+    # by all users, so chapters are always saved with their image list recorded.
+    # (Never switch the global flag on: it is shared by every running task.)
+    if ctx.config.crawler.ignore_images:
+        ctx.config.crawler.ignore_images = False
+    include_images = True
     if should_ignore_chapter_images(url):
-        ctx.config.crawler.ignore_images = True
+        include_images = False
         print(f"[IMAGES] Skipping chapter images for {get_url_host(url)} (admin rule)")
     elif user_ignores_chapter_images(user_id, url):
-        ctx.config.crawler.ignore_images = True
+        include_images = False
         print(f"[IMAGES] Skipping chapter images for {get_url_host(url)} (user {user_id} setting)")
 
     if on_total_known:
@@ -1984,6 +1989,21 @@ def _crawl_v4_with_progress_impl(
     if resume_missing:
         reopened = ctx.chapters.reopen_empty(chapters)
         print(f"[RETRY] Reopened {reopened} stored-empty chapter(s) for {novel.title}")
+
+    # Cached chapters that still need pictures: saved with raw remote links (old
+    # images-off runs) or with images never downloaded. Signed links expire, so the
+    # chapter page is fetched again to get fresh ones. Checked before downloading.
+    stale_image_chapters = []
+    if include_images:
+        for chapter_id in chapters:
+            cached = ctx.chapters.get(chapter_id)
+            if not cached.is_available:
+                continue
+            body = ctx.files.load_text(cached.content_file)
+            if re.search(r"""<img\b[^>]*\bsrc=["'](?!images/)""", body, re.I) or any(
+                not image.is_available for image in ctx.images.list(chapter_id=chapter_id)
+            ):
+                stale_image_chapters.append(chapter_id)
 
     total = len(chapters)
     successful_chapter_ids = set()
@@ -2029,10 +2049,6 @@ def _crawl_v4_with_progress_impl(
 
                     if chapter_id not in successful_chapter_ids:
                         successful_chapter_ids.add(chapter_id)
-
-                        chapter_image_ids.extend(
-                            ctx.images.list_ids(chapter_id=chapter.id)
-                        )
 
                         if on_progress:
                             on_progress(
@@ -2113,6 +2129,24 @@ def _crawl_v4_with_progress_impl(
     if cancel_event.is_set():
         raise Exception("Cancelled")
 
+    # Refresh cached chapters that need pictures. A failure keeps the cached text.
+    if stale_image_chapters:
+        print(f"[IMAGES] Refreshing {len(stale_image_chapters)} cached chapter(s) to restore images")
+        futures = {
+            crawler.taskman.submit_task(
+                ctx.crawler.fetch_chapter, user.id, chapter_id, custom=crawler, refresh=True
+            ): chapter_id
+            for chapter_id in stale_image_chapters
+        }
+        for _ in crawler.taskman.resolve(futures, desc="Refresh", unit=" c", signal=cancel_event):
+            pass
+        if cancel_event.is_set():
+            raise Exception("Cancelled")
+
+    if include_images:
+        for chapter_id in chapters:
+            chapter_image_ids.extend(ctx.images.list_ids(chapter_id=chapter_id))
+
     # Image guard. Every chapter has its own image id even when the picture is
     # the same (e.g. one imgur banner in 96 chapters), and each failed download
     # retries ~5x with 120 s back-offs. If the host is rate limiting us, that is
@@ -2176,6 +2210,8 @@ def _crawl_v4_with_progress_impl(
         artifact = ctx.binder.make_artifact(
             novel.id,
             novel.title,
+            chapter_ids=chapters,
+            include_images=include_images,
             format=OutputFormat.text,
             user_id=user.id,
             signal=cancel_event,
@@ -2204,6 +2240,8 @@ def _crawl_v4_with_progress_impl(
         artifact = ctx.binder.make_artifact(
             novel.id,
             novel.title,
+            chapter_ids=chapters,
+            include_images=include_images,
             format=OutputFormat.epub,
             user_id=user.id,
         )
@@ -2273,6 +2311,8 @@ def _crawl_v4_with_progress_impl(
                     artifact = ctx.binder.make_artifact(
                         novel.id,
                         novel.title,
+                        chapter_ids=chapters,
+                        include_images=include_images,
                         format=target_format,
                         user_id=user.id,
                         epub=artifact,
