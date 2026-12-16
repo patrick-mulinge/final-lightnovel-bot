@@ -36,7 +36,7 @@ NOVNC_DIR="${NOVNC_DIR:-${HOME}/noVNC}"
 CLOUDFLARED_BIN_PATH="${HOME}/bin/cloudflared"
 CONFIG_FILE="./lncrawl-s4-config.json"
 ARCH="$(uname -m)"
-GITHUB_ZIP_URL="${GITHUB_ZIP_URL:-https://github.com/patrick-mulinge/final-lightnovel-bot/archive/refs/heads/headed-browser-test.zip}"
+GITHUB_ZIP_URL="${GITHUB_ZIP_URL:-https://github.com/patrick-mulinge/final-lightnovel-bot/archive/refs/heads/main.zip}"
 IS_INTERACTIVE=0
 if [[ -t 0 && -t 1 ]]; then IS_INTERACTIVE=1; fi
 
