@@ -278,6 +278,7 @@ ensure_env() {
   local help_default="@novelsfinder"
   [[ "$(dotenv_get TEST_BOT)" == "0" ]] || help_default="off"
   ask_env SOLVE_HELP_CHAT "SOLVE_HELP_CHAT (group asked to solve Cloudflare checks, 'off' to disable)" "$help_default"
+  ask_env S4_SLOTS "S4_SLOTS (bot processes on this VPS, 1-8; each one downloads 1 task at a time)" "2"
   if [[ "$(dotenv_get TEST_BOT)" != "0" && -z "$(dotenv_get DB_TABLE_PREFIX)" ]]; then
     dotenv_set DB_TABLE_PREFIX "s4t_"
   fi
@@ -293,6 +294,7 @@ load_env() {
   export TEST_BOT="${TEST_BOT:-1}"
   export DB_TABLE_PREFIX="${DB_TABLE_PREFIX:-s4t_}"
   export SERVER_ID="${SERVER_ID:-s4}"
+  export S4_SLOTS="${S4_SLOTS:-1}"
   if [[ "$TEST_BOT" != "0" ]]; then export CHAPTER_DATABASE_URL=""; fi
   # Host/port/name/user stay empty so main.py uses its hardcoded defaults.
   if [[ -z "${BOT_TOKEN:-}" || -z "${DB_PASSWORD:-}" ]]; then
@@ -371,13 +373,16 @@ mkdir -p "$LNCRAWL_DATA_PATH"
 export DATABASE_URL="sqlite:///${LNCRAWL_DATA_PATH}/sqlite.db"
 # The crawler also saves its resolved settings back into the config file, and a
 # saved database.url beats the environment. Overwrite it every start.
-"$VENV_PY" - "$LNCRAWL_CONFIG" "$DATABASE_URL" <<'PY'
+patch_config() {  # patch_config <config file> <database url>
+  "$VENV_PY" - "$1" "$2" <<'PY'
 import json, sys
 path, url = sys.argv[1], sys.argv[2]
 data = json.load(open(path))
 data.setdefault("database", {})["url"] = url
 json.dump(data, open(path, "w"), indent=2)
 PY
+}
+patch_config "$LNCRAWL_CONFIG" "$DATABASE_URL"
 export NOVNC_PORT VNC_PORT
 export CLOUDFLARED_BIN="${CLOUDFLARED_BIN:-$(command -v cloudflared || echo "$CLOUDFLARED_BIN_PATH")}"
 unset MOZ_HEADLESS || true
@@ -389,26 +394,66 @@ start_xvfb
 start_vnc
 start_websockify
 
-# Do not kill WTR's Chrome. Only stop a previous copy of this bot.
-if [[ -f data/s4.pid ]] && kill -0 "$(cat data/s4.pid)" 2>/dev/null; then
-  warn "An existing main.py is running. Not starting a second one."
-  echo "Running PID $(cat data/s4.pid). Stop it with: ./stop-s4.sh"
-  exit 0
+# ---- Bot processes ("slots") on this VPS ---------------------------------------------
+# Slot 1 is the main process (SERVER_ID as in s4.env; on s4 it also polls Telegram).
+# Slots 2..N are extra workers named <SERVER_ID>-2, -3, ... Every slot downloads one task
+# at a time and has its own data folder, SQLite file and Chrome profile, so tasks never share
+# settings or browser state. They share this VPS's display and noVNC link, and a lock makes
+# sure only one Cloudflare window is open at a time (the others wait their turn).
+# Do not kill WTR's Chrome. Only stop previous copies of this bot.
+BASE_SERVER_ID="$SERVER_ID"
+PROJECT_DIR="$PWD"
+SLOTS="${S4_SLOTS:-1}"
+if ! [[ "$SLOTS" =~ ^[0-9]+$ ]] || (( SLOTS < 1 || SLOTS > 8 )); then
+  warn "S4_SLOTS='$SLOTS' is not a number from 1 to 8. Using 1."
+  SLOTS=1
 fi
+export SOLVE_LOCK_FILE="${SOLVE_LOCK_FILE:-$PROJECT_DIR/data/solve-window.lock}"
+export SERVER_GROUP="${SERVER_GROUP:-$BASE_SERVER_ID}"
 
 echo
-echo "S4  DISPLAY=$DISPLAY  VNC=127.0.0.1:${VNC_PORT}  noVNC=127.0.0.1:${NOVNC_PORT}"
+echo "S4  DISPLAY=$DISPLAY  VNC=127.0.0.1:${VNC_PORT}  noVNC=127.0.0.1:${NOVNC_PORT}  slots=${SLOTS}"
 echo "Chrome binary, separate profile. WTR display :99 is not used."
 echo
 
-LOG_FILE="${HOME}/lightnovel-s4.log"
-nohup "$VENV_PY" -u main.py >>"$LOG_FILE" 2>&1 &
-echo $! > data/s4.pid
-sleep 1
-if kill -0 "$(cat data/s4.pid)" 2>/dev/null; then
-  ok "Started PID $(cat data/s4.pid)"
-  echo "tail -f $LOG_FILE"
-else
-  err "main.py exited immediately. See $LOG_FILE"
-  exit 1
-fi
+start_slot() {
+  local n="$1" sid dir log pidfile
+  if (( n == 1 )); then
+    sid="$BASE_SERVER_ID"; dir="$PROJECT_DIR"
+    log="${HOME}/lightnovel-s4.log"; pidfile="$PROJECT_DIR/data/s4.pid"
+  else
+    sid="${BASE_SERVER_ID}-${n}"; dir="$PROJECT_DIR/slots/$n"
+    log="${HOME}/lightnovel-s4-${n}.log"; pidfile="$PROJECT_DIR/data/s4-${n}.pid"
+  fi
+  if [[ -f "$pidfile" ]] && kill -0 "$(cat "$pidfile")" 2>/dev/null; then
+    warn "Slot $n ($sid) is already running (PID $(cat "$pidfile")). Not starting a second copy."
+    return 0
+  fi
+  (
+    export SERVER_ID="$sid"
+    if (( n > 1 )); then
+      mkdir -p "$dir/lncrawl" "$dir/data" "$dir/novels"
+      export LNCRAWL_DATA_PATH="$dir/lncrawl"
+      export DATABASE_URL="sqlite:///${LNCRAWL_DATA_PATH}/sqlite.db"
+      export LNCRAWL_CONFIG="$dir/lncrawl-s4-config.json"
+      cp "$PROJECT_DIR/$CONFIG_FILE" "$LNCRAWL_CONFIG"
+      patch_config "$LNCRAWL_CONFIG" "$DATABASE_URL"
+    fi
+    cd "$dir"
+    nohup "$PROJECT_DIR/.venv-s4/bin/python" -u "$PROJECT_DIR/main.py" >>"$log" 2>&1 &
+    echo $! > "$pidfile"
+  )
+  sleep 1
+  if kill -0 "$(cat "$pidfile")" 2>/dev/null; then
+    ok "Slot $n started as $sid, PID $(cat "$pidfile")   tail -f $log"
+  else
+    err "Slot $n ($sid) exited immediately. See $log"
+    return 1
+  fi
+}
+
+failed=0
+for ((slot = 1; slot <= SLOTS; slot++)); do
+  start_slot "$slot" || failed=1
+done
+exit "$failed"

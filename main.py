@@ -335,21 +335,35 @@ SERVER_ID = os.getenv("SERVER_ID")
 # Workers that pick other servers' failed tasks. Each should run its own
 # headed browser on its own VPS. Telegram polling, the local-API controller and
 # the search probe stay s4-only (two pollers on one token would break the bot).
-RETRY_SERVERS = {x.strip() for x in (os.environ.get("RETRY_SERVERS") or "s4,s5").split(",") if x.strip()}
-IS_RETRY_WORKER = SERVER_ID in RETRY_SERVERS
+# S4_VENV is True only for the standalone (non-Docker) deployment started by
+# "Start lightnovel crawler.sh", which exports LNCRAWL_S4=1. The Docker image never
+# sets it, so Docker keeps its original behaviour (only s4 is a retry worker and it
+# also takes normal pending tasks) with no extra environment variables.
+S4_VENV = os.environ.get("LNCRAWL_S4") == "1"
+# One VPS can run several bot processes ("slots"): s4, s4-2, s4-3 ... Every slot is its
+# own server (own task, own data folder, own Chrome profile, own progress messages).
+# The SERVER_GROUP is the VPS: the id without the "-N" suffix. Slots of one group share
+# an IP address, so a failed task is never retried on a sibling slot.
+SERVER_GROUP = (os.environ.get("SERVER_GROUP") or re.sub(r"-\d+$", "", SERVER_ID or "")).strip()
+# RETRY_SERVERS lists the retry VPSes (groups), e.g. "s4,s5". Docker workers are not in the
+# list, but should set the same value so scans that fail on them are routed to the right VPS.
+RETRY_SERVERS = [x.strip() for x in (os.environ.get("RETRY_SERVERS") or ("s4,s5" if S4_VENV else "s4")).split(",") if x.strip()]
+IS_RETRY_WORKER = SERVER_GROUP in RETRY_SERVERS
 # Retry workers (s4, s5) only take work that failed elsewhere. In TEST_BOT mode
 # there are no Docker workers on the test tables, so default to off there.
 _ro = (os.environ.get("RETRY_ONLY") or "").strip().lower()
-RETRY_ONLY = IS_RETRY_WORKER and (_ro in ("1", "true", "yes", "on") if _ro else not TEST_BOT)
+RETRY_ONLY = IS_RETRY_WORKER and (_ro in ("1", "true", "yes", "on") if _ro else (S4_VENV and not TEST_BOT))
 # Previews: retry-only workers claim only scans that failed elsewhere and were handed to them.
+# The parameter is CLAIM_KEYS: a scan can be handed to one slot ("s4-2") or to a whole VPS ("s4").
 PREVIEW_CLAIM_SQL = (
-    "AND retry_server_id = %s" if RETRY_ONLY else "AND (retry_server_id IS NULL OR retry_server_id = %s)"
+    "AND retry_server_id = ANY(%s)" if RETRY_ONLY else "AND (retry_server_id IS NULL OR retry_server_id = ANY(%s))"
 )
 # Pending tasks: retry-only workers take only user-requested retries assigned to them.
 TASK_RETRY_ONLY_SQL = "AND t.is_user_retry" if RETRY_ONLY else ""
 
 if not SERVER_ID:
     SERVER_ID = f"worker_{os.getpid()}"  # unique per process
+CLAIM_KEYS = sorted({SERVER_ID, SERVER_GROUP or SERVER_ID})
 
 import uuid
 RUN_ID = str(uuid.uuid4())  # unique per process instance, changes on every restart
@@ -1123,6 +1137,52 @@ def get_url_host(url: str):
     return normalize_site_domain(url)
 
 
+# ---------------------- SITE -> VPS PINNING ----------------------
+# A Cloudflare clearance belongs to one IP address and the chapter cache to one server, so
+# retries for a site should always run on the same retry VPS. The VPS is picked by a hash of
+# the domain among the retry VPSes that are online right now (all servers compute the same
+# answer). If a VPS stops sending heartbeats, its sites move to the one that is left.
+_group_cache = {"at": 0.0, "groups": []}
+
+
+def _live_retry_groups():
+    now = time.time()
+    if _group_cache["groups"] and now - _group_cache["at"] < 15:
+        return list(_group_cache["groups"])
+    live = set()
+    conn = get_db_connection()
+    if conn:
+        try:
+            with conn.cursor() as cur:
+                cur.execute("""
+                    SELECT DISTINCT regexp_replace(server_id, '-[0-9]+$', '') AS grp
+                    FROM servers
+                    WHERE status = 'online' AND last_heartbeat > NOW() - INTERVAL '45 seconds'
+                """)
+                live = {r["grp"] for r in cur.fetchall()}
+            conn.commit()
+        except Exception as e:
+            print(f"[ROUTING] could not read live servers: {e}")
+        finally:
+            conn.close()
+    groups = sorted(g for g in set(RETRY_SERVERS) if g in live or g == SERVER_GROUP)
+    if not groups:
+        groups = sorted(set(RETRY_SERVERS)) or [PREVIEW_RETRY_SERVER]
+    _group_cache.update(at=now, groups=groups)
+    return list(groups)
+
+
+def site_owner_group(url_or_domain) -> str:
+    """The retry VPS (group) that owns this site's scans and failed downloads."""
+    import hashlib
+
+    domain = normalize_site_domain(url_or_domain) or str(url_or_domain or "").strip().lower()
+    groups = _live_retry_groups()
+    if len(groups) == 1:
+        return groups[0]
+    return groups[int(hashlib.md5(domain.encode("utf-8")).hexdigest(), 16) % len(groups)]
+
+
 # ---------------------- GOOGLE SHARE / SHORT LINK RESOLVE ----------------------
 SHARE_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -1772,7 +1832,7 @@ def _v4():
             ctx.sources.rejected = _NeverReject()
         except Exception as e:
             print(f"[V4 INIT WARNING] Could not patch ctx.sources.rejected: {e}")
-        if os.environ.get("LNCRAWL_S4") == "1" or IS_RETRY_WORKER:
+        if S4_VENV:
             try:
                 import s4_browser
                 s4_browser.set_notifier(
@@ -2762,7 +2822,7 @@ def process_preview_loop():
                     ORDER BY id ASC
                     LIMIT 1
                     FOR UPDATE SKIP LOCKED;
-                """, (ALLOWED_CRAWLER, SERVER_ID))
+                """, (ALLOWED_CRAWLER, CLAIM_KEYS))
                 req = cur.fetchone()
                 if not req:
                     conn.commit()
@@ -2777,7 +2837,7 @@ def process_preview_loop():
                       AND server_id IS NULL
                       {PREVIEW_CLAIM_SQL}
                     RETURNING *;
-                """, (SERVER_ID, RUN_ID, req['id'], SERVER_ID))
+                """, (SERVER_ID, RUN_ID, req['id'], CLAIM_KEYS))
                 req = cur.fetchone()
                 if not req:
                     conn.commit()
@@ -2824,7 +2884,8 @@ def process_preview_loop():
 
                 # v4 scans tried outside s4 get one silent fallback to s4. Only
                 # an s4 failure is shown to the user as a failed scan.
-                if req['version'] == 'v4' and SERVER_ID != PREVIEW_RETRY_SERVER:
+                scan_owner = site_owner_group(req['url'])
+                if req['version'] == 'v4' and SERVER_GROUP != scan_owner:
                     with conn.cursor() as cur:
                         cur.execute("""
                             UPDATE preview_requests
@@ -2833,12 +2894,12 @@ def process_preview_loop():
                                 error = %s
                             WHERE id = %s AND status = 'processing';
                         """, (
-                            PREVIEW_RETRY_SERVER,
-                            f"{error_text} (retrying scan on {PREVIEW_RETRY_SERVER})",
+                            scan_owner,
+                            f"{error_text} (retrying scan on {scan_owner})",
                             req['id'],
                         ))
                         conn.commit()
-                    print(f"[PREVIEW] ID {req['id']} failed on {SERVER_ID}; retrying on {PREVIEW_RETRY_SERVER}: {error_text}")
+                    print(f"[PREVIEW] ID {req['id']} failed on {SERVER_ID}; retrying on {scan_owner}: {error_text}")
                     continue
 
                 # v3 retains its original two-attempt behavior. v4 on s4 is
@@ -9406,15 +9467,19 @@ def process_tasks_loop(generation):
                           AND t.retry_count < 2
                           AND t.crawler_version= %s
                           AND NOT t.is_user_retry
-                          AND (t.server_id IS NULL OR t.server_id != %s)
+                          AND (t.server_id IS NULL OR regexp_replace(t.server_id, '-[0-9]+$', '') != %s)
                           {limited_site_block_sql("t")}
                           {task_hold_guard_sql("t")}
                         ORDER BY t.id ASC
-                        LIMIT 1
+                        LIMIT 25
                         FOR UPDATE OF t SKIP LOCKED
-                    """, (ALLOWED_CRAWLER, SERVER_ID))
+                    """, (ALLOWED_CRAWLER, SERVER_GROUP))
 
-                    task = cur.fetchone()
+                    # Only the VPS that owns the site retries it (same IP and cache every time).
+                    task = next(
+                        (row for row in cur.fetchall() if site_owner_group(row["url"]) == SERVER_GROUP),
+                        None,
+                    )
 
                     if task:
                         # Notify user that s2 is retrying their task

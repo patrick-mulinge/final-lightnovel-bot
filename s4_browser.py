@@ -8,6 +8,7 @@ A clearance is only returned with the User-Agent that produced it.
 from __future__ import annotations
 
 import asyncio
+import fcntl
 import json
 import os
 import re
@@ -265,6 +266,7 @@ class _Tunnel:
 
 _tunnel = _Tunnel()
 _TOKEN_FILE_LOCK = threading.Lock()
+_WINDOW_WAIT = float(os.environ.get("S4_WINDOW_WAIT", "900") or "900")   # max seconds a task waits for its turn
 
 
 def _token_file() -> str:
@@ -320,6 +322,57 @@ class _RemoteLink:
                 _write_tokens(_active_tokens)
             except Exception as exc:
                 print(f"[S4] could not revoke solve token: {exc}")
+
+
+class _WindowLock:
+    """One visible Cloudflare window per VPS, across every bot process (slot) on it.
+
+    All slots share one display and one noVNC link, so two windows at once would stack and
+    the person solving could not tell them apart. flock is released by the OS when a process
+    dies, so a crashed slot never blocks the others. Each slot still gets its own solve, its
+    own link and its own time limit once it holds the lock.
+    """
+
+    def __init__(self) -> None:
+        self.fh = None
+
+    @staticmethod
+    def _path() -> str:
+        return os.environ.get("SOLVE_LOCK_FILE") or os.path.join(
+            os.path.dirname(_token_file()), "solve-window.lock"
+        )
+
+    def acquire(self, max_wait: float, on_wait: Optional[Callable[[], None]] = None) -> bool:
+        path = self._path()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        fh = open(path, "a+")
+        deadline = time.time() + max_wait
+        announced = False
+        while True:
+            try:
+                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self.fh = fh
+                return True
+            except OSError:
+                pass
+            if time.time() >= deadline:
+                fh.close()
+                return False
+            if not announced and on_wait is not None:
+                announced = True
+                try:
+                    on_wait()
+                except Exception as exc:
+                    print(f"[S4] wait notice failed: {exc}")
+            time.sleep(1.0)
+
+    def release(self) -> None:
+        fh, self.fh = self.fh, None
+        if fh is not None:
+            try:
+                fcntl.flock(fh, fcntl.LOCK_UN)
+            finally:
+                fh.close()
 
 
 def _profile_user_agent(profile_name: str) -> str:
@@ -583,6 +636,23 @@ def wrap(solver):
             raise _launch_error(
                 f"Chrome could not start a window {int(since)}s ago; not opening another link yet"
             )
+        window = _WindowLock()
+        if not window.acquire(
+            _WINDOW_WAIT,
+            lambda: _notify(
+                "⏳ Another download on this server is showing its Cloudflare check right now. "
+                "Yours is next. You will get your own link as soon as it is free."
+            ),
+        ):
+            raise RuntimeError(
+                f"Waited {_mins(_WINDOW_WAIT)} for a free Cloudflare window and none became free"
+            )
+        try:
+            return _headed_locked(url, proxy, profile_dir, origin=origin, timeout=timeout)
+        finally:
+            window.release()
+
+    def _headed_locked(url, proxy, profile_dir, *, origin: str, timeout: float):
         link = _RemoteLink()
         opened = link.start()
         dm = group = None

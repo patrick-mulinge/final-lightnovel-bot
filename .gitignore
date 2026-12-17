@@ -9,3 +9,9 @@ pending_epub_uploads/
 new sources/
 **/__pycache__/
 *.py[cod]
+
+# standalone (non-Docker) deployment: secrets, venv, runtime data
+s4.env
+data/
+.venv-s4/
+slots/

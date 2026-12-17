@@ -1,0 +1,18 @@
+# Keep the standalone deployment's files out of the Docker build context
+s4.env
+.env
+data/
+slots/
+.venv/
+.venv-s4/
+novels/
+pending_epub_uploads/
+__pycache__/
+**/__pycache__/
+*.pyc
+.git/
+Start lightnovel crawler.sh
+stop-s4.sh
+s4.env.example
+s4_browser.py
+lncrawl-s4-config.json
