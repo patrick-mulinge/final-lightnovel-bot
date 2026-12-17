@@ -2,8 +2,12 @@
 """Crawler for FUCKNOVELPIA (https://fucknovelpia.com).
 
 Site shape (from captured pages):
-* Novel page ``/novel/<slug>`` is server-rendered and lists EVERY chapter in
-  ``ol#chapter-list`` (the UI only hides rows past 50), oldest first.
+* Novel page ``/novel/<slug>`` is server-rendered, oldest chapter first, in
+  ``ol#chapter-list``. Short novels list every chapter there. Long novels are rendered
+  PARTIALLY (``data-ssr-partial="1"``, only about 100 rows, ``data-ssr-total`` holds the real
+  count) and the site's own script loads the rest from
+  ``/v2/api_chapter_list.php?hash=<hash>[&v=<version>]`` -> ``{"chapters": [{n, key, label}]}``.
+  ``parse_chapter_list`` does the same request, so every chapter is found.
 * Chapter page ``/chapter.php?hash=<40-hex>&ch=<4-digit>`` sits behind a
   Cloudflare Turnstile challenge. The scraper escalates to its solver on its own;
   this source only has to notice a challenge page that slipped through.
@@ -21,6 +25,7 @@ Site shape (from captured pages):
 from __future__ import annotations
 
 import io
+import json
 import os
 import re
 import urllib.request
@@ -188,6 +193,93 @@ class FucknovelpiaCrawler(SoupTemplate):
 
     # ---------------------------------------------------------------- chapters
 
+    @staticmethod
+    def _to_int(value) -> int:
+        try:
+            return int(str(value).strip())
+        except (TypeError, ValueError):
+            return 0
+
+    def parse_chapter_list(self, tag: PageSoup, novel: Novel, volume=None) -> None:
+        super().parse_chapter_list(tag, novel, volume)
+        try:
+            self._complete_chapter_list(tag, novel)
+        except Exception:
+            ctx.logger.warn("Could not complete the chapter list", exc_info=True)
+
+    def _complete_chapter_list(self, soup: PageSoup, novel: Novel) -> None:
+        main = soup.select_one("main[data-novel-hash]")
+        chapter_list = soup.select_one("ol#chapter-list")
+        book_hash = str(main.get("data-novel-hash") or "") if main else ""
+        if not book_hash and novel.chapters:
+            book_hash = (parse_qs(urlparse(novel.chapters[0].url).query).get("hash") or [""])[0]
+        if not book_hash:
+            return
+        version = (str(main.get("data-novel-version") or "main") if main else "main") or "main"
+        partial = bool(chapter_list) and str(chapter_list.get("data-ssr-partial") or "") == "1"
+        total = max(
+            self._to_int(chapter_list.get("data-ssr-total")) if chapter_list else 0,
+            self._to_int(main.get("data-novel-total")) if main else 0,
+        )
+        have = len(novel.chapters)
+        if not partial and total <= have:
+            return  # the page already listed everything
+
+        full = self._fetch_full_chapter_list(book_hash, version)
+        if full and len(full) > have:
+            novel.chapters = []
+            for item in full:
+                key = str(item.get("key") or "").strip()
+                if not key:
+                    continue
+                number = self._to_int(item.get("n")) if item.get("n") is not None else self._to_int(key)
+                label = str(item.get("label") or "").strip()
+                novel.add_chapter(
+                    url=self._chapter_url(book_hash, key, version),
+                    title=label or f"Chapter {number or len(novel.chapters) + 1}",
+                )
+            ctx.logger.info(f"Chapter list: {have} on the page, {len(novel.chapters)} from the site's list API")
+            return
+
+        # The API did not answer. Chapter URLs are numbered, so continue the numbering up to
+        # the total the page states (only when the rows we have run 1, 2, 3 ... without gaps).
+        keys = [self._to_int((parse_qs(urlparse(c.url).query).get("ch") or [""])[0]) for c in novel.chapters]
+        width = max((len((parse_qs(urlparse(c.url).query).get("ch") or [""])[0]) for c in novel.chapters), default=4)
+        if keys and total > have and keys == list(range(keys[0], keys[0] + len(keys))):
+            for number in range(keys[-1] + 1, keys[0] + total):
+                novel.add_chapter(
+                    url=self._chapter_url(book_hash, str(number).zfill(width), version),
+                    title=f"Chapter {number}",
+                )
+            ctx.logger.warn(
+                f"Chapter list API unavailable: continued the numbering from {have} to {len(novel.chapters)} chapters"
+            )
+
+    def _fetch_full_chapter_list(self, book_hash: str, version: str) -> List[dict]:
+        params = {"hash": book_hash}
+        if version != "main":
+            params["v"] = version
+        url = f"{self.scraper.origin}v2/api_chapter_list.php?{urlencode(params)}"
+        try:
+            data = self.scraper.get_json(url)
+            if isinstance(data, (str, bytes)):
+                data = json.loads(data)
+        except Exception as exc:
+            ctx.logger.warn(f"Chapter list API failed: {exc}")
+            return []
+        items = data.get("chapters") if isinstance(data, dict) else None
+        items = [i for i in (items or []) if isinstance(i, dict) and i.get("key")]
+        # oldest first, as on the page
+        if items and all(str(i.get("key")).strip().isdigit() for i in items):
+            items.sort(key=lambda i: self._to_int(i.get("key")))
+        return items
+
+    def _chapter_url(self, book_hash: str, key: str, version: str = "main") -> str:
+        params = {"hash": book_hash, "ch": key}
+        if version and version != "main":
+            params["v"] = version
+        return f"{self.scraper.origin}chapter.php?{urlencode(params)}"
+
     def parse_chapter_title(self, soup: PageSoup, chapter: Chapter) -> None:
         tag = soup.select_one(self.chapter_title_selector)
         title = (tag.text if tag else soup.text).strip()
@@ -200,14 +292,14 @@ class FucknovelpiaCrawler(SoupTemplate):
         return self._clean_chapter_url(chapter.url)
 
     def _clean_chapter_url(self, href: str) -> str:
-        """Keep only ``hash`` and ``ch`` (drops the one-shot ``nts``/``nt`` tokens)."""
+        """Keep only ``hash``, ``ch`` and ``v`` (drops the one-shot ``nts``/``nt`` tokens)."""
         url = self.absolute_url(href)
         query = parse_qs(urlparse(url).query)
         try:
-            return (
-                f"{self.scraper.origin}chapter.php?"
-                f"{urlencode({'hash': query['hash'][0], 'ch': query['ch'][0]})}"
-            )
+            params = {"hash": query["hash"][0], "ch": query["ch"][0]}
+            if query.get("v") and query["v"][0] != "main":
+                params["v"] = query["v"][0]
+            return f"{self.scraper.origin}chapter.php?{urlencode(params)}"
         except (KeyError, IndexError):
             return url
 
