@@ -511,6 +511,9 @@ def setup_tasks_table():
             )
             cur.execute("ALTER TABLE tasks ADD COLUMN IF NOT EXISTS is_user_retry BOOLEAN NOT NULL DEFAULT FALSE;")
             cur.execute("ALTER TABLE tasks ADD COLUMN IF NOT EXISTS retry_server_id TEXT;")
+            cur.execute("ALTER TABLE tasks ADD COLUMN IF NOT EXISTS reserved_server_id TEXT;")
+            cur.execute("ALTER TABLE tasks ADD COLUMN IF NOT EXISTS reserved_until TIMESTAMP;")
+            cur.execute("ALTER TABLE tasks ADD COLUMN IF NOT EXISTS restart_count INTEGER DEFAULT 0;")
             cur.execute("ALTER TABLE tasks ADD COLUMN IF NOT EXISTS retry_expires_at TIMESTAMP;")
             cur.execute("ALTER TABLE tasks ADD COLUMN IF NOT EXISTS missing_chapters INT NOT NULL DEFAULT 0;")
             cur.execute("ALTER TABLE tasks ADD COLUMN IF NOT EXISTS retry_attempts INT NOT NULL DEFAULT 0;")
@@ -1177,6 +1180,8 @@ def _live_retry_groups():
     return list(groups)
 
 
+RESTART_RESERVE_MINUTES = int(os.environ.get("RESTART_RESERVE_MINUTES", "10") or 10)
+RESTART_REQUEUE_LIMIT = int(os.environ.get("RESTART_REQUEUE_LIMIT", "3") or 3)
 S4_USER_CAP = int(os.environ.get("S4_USER_CAP", "1") or 1)
 
 
@@ -7105,17 +7110,21 @@ if SERVER_ID == "s4":
                             "elsewhere. Use the same-server retry, or try again later."
                         )
                     headed_live = [g for g in live_all if g in RETRY_SERVERS]
+                    # Restart elsewhere always means a headed VPS (s4/s5 and their slots), the
+                    # last resort: from s4 it goes to s5 and vice versa, from Docker to the
+                    # site's owner. Never to another Docker worker.
                     owner = None
                     try:
                         owner = site_owner_group(task['url'])
                     except Exception:
                         pass
-                    if owner in live_all:
-                        pin_server = owner
-                    elif headed_live and orig_group not in RETRY_SERVERS:
-                        pin_server = headed_live[0]
-                    else:
-                        pin_server = live_all[0]
+                    if not headed_live:
+                        conn.rollback()
+                        return False, (
+                            f"❌ No other browser server ({'/'.join(RETRY_SERVERS)}) is online right now, "
+                            "so nothing was queued. Use the same-server retry, or try again later."
+                        )
+                    pin_server = owner if owner in headed_live else headed_live[0]
                 # Prefer original server (cache lives there); clear completed_at so it runs again.
                 cur.execute("""
                     UPDATE tasks
@@ -9725,8 +9734,13 @@ def process_tasks_loop(generation):
                           AND (t.is_user_retry OR t.server_id IS NULL OR t.server_id != %s)
                           {limited_site_block_sql("t")}
                           {task_hold_guard_sql("t")}
+                          AND (t.reserved_server_id IS NULL
+                               OR t.reserved_server_id = %s
+                               OR t.reserved_until IS NULL
+                               OR t.reserved_until < NOW())
                         ORDER BY
                             CASE WHEN COALESCE(t.force_start, FALSE) THEN 0 ELSE 1 END,
+                            CASE WHEN t.reserved_server_id = %s THEN 0 ELSE 1 END,
                             CASE WHEN t.is_user_retry THEN 0 ELSE 1 END,
                             CASE
                                 WHEN (
@@ -9742,7 +9756,7 @@ def process_tasks_loop(generation):
                             t.id ASC
                         LIMIT 60
                         FOR UPDATE SKIP LOCKED
-                    """, (ALLOWED_CRAWLER, CLAIM_KEYS, SERVER_ID))
+                    """, (ALLOWED_CRAWLER, CLAIM_KEYS, SERVER_ID, SERVER_ID, SERVER_ID))
 
                     # Cloudflare sites go to the headed VPS that owns them; see task_allowed_here().
                     task = next(
@@ -9767,6 +9781,8 @@ def process_tasks_loop(generation):
                         run_id=%s,
                         force_start=FALSE,
                         hold_until=NULL,
+                        reserved_server_id=NULL,
+                        reserved_until=NULL,
                         last_progress_at=NOW()
                     WHERE id=%s
                     """,
@@ -11393,7 +11409,8 @@ def reap_orphaned_tasks():
             try:
                 with conn.cursor() as cur:
                     cur.execute("""
-                        SELECT t.id, t.chat_id, t.user_id
+                        SELECT t.id, t.chat_id, t.user_id, t.server_id, t.is_user_retry,
+                               COALESCE(t.restart_count, 0) AS restart_count
                         FROM tasks t
                         LEFT JOIN servers s ON s.server_id = t.server_id
                         WHERE t.status = 'running'
@@ -11407,16 +11424,46 @@ def reap_orphaned_tasks():
                     """)
                     orphaned = cur.fetchall()
                     for t in orphaned:
-                        cur.execute(
-                            "UPDATE tasks SET status='failed', server_id=NULL, completed_at=NOW(), retry_count = retry_count + 1 WHERE id=%s",
-                            (t['id'],)
-                        )
-                        try:
-                            send_task_message(
-                                t['chat_id'],
-                                "⚠️ Your download was interrupted by a server restart. Retrying automatically, or send /download again.",
-                                t['user_id']
+                        if t['restart_count'] >= RESTART_REQUEUE_LIMIT:
+                            # Keeps crashing its server: stop looping, use the old path.
+                            cur.execute(
+                                "UPDATE tasks SET status='failed', server_id=NULL, completed_at=NOW(), retry_count = retry_count + 1 WHERE id=%s",
+                                (t['id'],)
                             )
+                            note = "⚠️ Your download was interrupted by server restarts several times and was stopped. Send /download again."
+                        elif t['is_user_retry']:
+                            # Pinned retry: stays pinned to its server, which resumes it when back.
+                            cur.execute(
+                                """UPDATE tasks SET status='pending', run_id=NULL, completed_at=NULL,
+                                       last_progress_at=NULL, restart_count = COALESCE(restart_count, 0) + 1
+                                   WHERE id=%s AND status='running'""",
+                                (t['id'],)
+                            )
+                            note = (
+                                "⚠️ Your download was interrupted by a server restart. "
+                                "It resumes automatically when that server is back."
+                            )
+                        else:
+                            # Reserve for the server that was running it: it gets the task as its
+                            # first pick if it returns within RESTART_RESERVE_MINUTES (and still
+                            # first after that if nobody took it); other servers may take it once
+                            # the reservation has run out. No retry attempt is used up.
+                            cur.execute(
+                                """UPDATE tasks SET status='pending', run_id=NULL, completed_at=NULL,
+                                       last_progress_at=NULL, server_id=NULL,
+                                       reserved_server_id=%s,
+                                       reserved_until = NOW() + (%s * INTERVAL '1 minute'),
+                                       restart_count = COALESCE(restart_count, 0) + 1
+                                   WHERE id=%s AND status='running'""",
+                                (t['server_id'], RESTART_RESERVE_MINUTES, t['id'])
+                            )
+                            note = (
+                                "⚠️ Your download was interrupted by a server restart. It resumes "
+                                f"automatically: the same server gets first chance for {RESTART_RESERVE_MINUTES} "
+                                "minutes, then any server can take it."
+                            )
+                        try:
+                            send_task_message(t['chat_id'], note, t['user_id'])
                         except Exception:
                             pass
                     conn.commit()
