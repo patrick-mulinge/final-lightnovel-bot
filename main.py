@@ -420,7 +420,7 @@ _DB_TABLES = (
     "bot_settings", "cf_protected_sites", "pending_uploads", "preview_requests", "search_requests",
     "search_source_health", "search_test_reports", "servers", "site_rules",
     "source_directory", "tasks", "user_controls", "user_retry_slots",
-    "user_settings", "wtrlab_config", "wtrlab_premium", "wtrlab_tasks",
+    "user_settings", "user_settings_log", "wtrlab_config", "wtrlab_premium", "wtrlab_tasks",
     "wtrlab_user_bans", "wtrlab_user_limits",
 )
 _TABLE_RE = re.compile(r"(?<![\w.\"])(" + "|".join(sorted(_DB_TABLES, key=len, reverse=True)) + r")(?![\w\"])")
@@ -727,6 +727,18 @@ def setup_user_settings_table():
                     PRIMARY KEY (user_id, key)
                 );
             """)
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS user_settings_log (
+                    id SERIAL PRIMARY KEY,
+                    user_id BIGINT NOT NULL,
+                    key TEXT NOT NULL,
+                    old_value TEXT,
+                    new_value TEXT,
+                    action TEXT NOT NULL DEFAULT 'set',
+                    changed_at TIMESTAMP NOT NULL DEFAULT NOW()
+                );
+            """)
+            cur.execute("CREATE INDEX IF NOT EXISTS user_settings_log_user_idx ON user_settings_log (user_id, changed_at)")
             conn.commit()
             print("[DB] user_settings table ready")
     except Exception as error:
@@ -769,6 +781,17 @@ def set_user_setting(user_id, key, value):
         return False
     try:
         with conn.cursor() as cur:
+            try:
+                cur.execute("SELECT value FROM user_settings WHERE user_id=%s AND key=%s", (int(user_id), key))
+                prev = cur.fetchone()
+                old_val = prev["value"] if prev else USER_SETTING_DEFAULTS[key]
+                if str(old_val) != str(value):
+                    cur.execute(
+                        "INSERT INTO user_settings_log (user_id, key, old_value, new_value, action) VALUES (%s,%s,%s,%s,'set')",
+                        (int(user_id), key, str(old_val), str(value)),
+                    )
+            except Exception as log_err:
+                print(f"[USER SETTINGS LOG] {log_err}")
             cur.execute(
                 """
                 INSERT INTO user_settings (user_id, key, value)
@@ -793,6 +816,16 @@ def reset_user_settings(user_id):
         return False
     try:
         with conn.cursor() as cur:
+            try:
+                cur.execute(
+                    """
+                    INSERT INTO user_settings_log (user_id, key, old_value, new_value, action)
+                    SELECT user_id, key, value, NULL, 'reset' FROM user_settings WHERE user_id=%s
+                    """,
+                    (int(user_id),),
+                )
+            except Exception as log_err:
+                print(f"[USER SETTINGS LOG] {log_err}")
             cur.execute("DELETE FROM user_settings WHERE user_id=%s", (int(user_id),))
         conn.commit()
         return True
@@ -6585,9 +6618,163 @@ if SERVER_ID == "s4":
         except Exception as error:
             print(f"[SETTINGS EDIT] {error}")
 
+    def _settings_report_text():
+        """Admin report: every user who changed a setting, with who they are and what they changed."""
+        conn = get_db_connection()
+        if not conn:
+            return None
+        try:
+            with conn.cursor() as cur:
+                cur.execute("SELECT user_id, key, value, updated_at FROM user_settings ORDER BY user_id, key")
+                rows = cur.fetchall()
+                cur.execute("""
+                    SELECT DISTINCT ON (user_id) user_id, username, first_name, last_name
+                    FROM tasks
+                    WHERE username IS NOT NULL OR first_name IS NOT NULL OR last_name IS NOT NULL
+                    ORDER BY user_id, id DESC
+                """)
+                names = {r["user_id"]: r for r in cur.fetchall()}
+            conn.commit()
+        finally:
+            conn.close()
+
+        per_user = {}
+        for r in rows:
+            if r["key"] not in USER_SETTING_DEFAULTS:
+                continue
+            if str(r["value"]) == str(USER_SETTING_DEFAULTS[r["key"]]):
+                continue   # back at the default: nothing changed
+            per_user.setdefault(r["user_id"], []).append(r)
+
+        if not per_user:
+            return "No user has changed any setting yet."
+
+        lines = [f"Settings report: {len(per_user)} user(s) changed at least one setting", ""]
+        for uid, items in sorted(per_user.items()):
+            n = names.get(uid) or {}
+            full = " ".join(x for x in (n.get("first_name"), n.get("last_name")) if x) or "(name unknown)"
+            uname = f"@{n['username']}" if n.get("username") else "(no username)"
+            lines.append(f"{full} | {uname} | id {uid}")
+            for r in items:
+                key, val = r["key"], r["value"]
+                if key == "images_sites":
+                    sites = parse_image_sites(val)
+                    shown = f"chapter images skipped on {len(sites)} site(s): " + ", ".join(sites)
+                elif key == "format":
+                    shown = "file format: " + SETTINGS_FORMAT_LABELS.get(val, val)
+                elif key == "range":
+                    shown = "chapter range: " + SETTINGS_RANGE_LABELS.get(val, val)
+                elif key == "progress":
+                    shown = "live progress: " + ("on" if val != "off" else "off")
+                else:
+                    shown = f"{key}: {val}"
+                when = r["updated_at"].strftime("%Y-%m-%d %H:%M") if r.get("updated_at") else ""
+                lines.append(f"   - {shown}   (changed {when})")
+            lines.append("")
+        return "\n".join(lines)
+
+    def _describe_setting_value(key, val):
+        if val is None:
+            return "default"
+        if key == "images_sites":
+            sites = parse_image_sites(val)
+            return ("skip images on: " + ", ".join(sites)) if sites else "images kept everywhere"
+        if key == "format":
+            return SETTINGS_FORMAT_LABELS.get(val, val)
+        if key == "range":
+            return SETTINGS_RANGE_LABELS.get(val, val)
+        if key == "progress":
+            return "on" if val != "off" else "off"
+        return str(val)
+
+    def _settings_fullreport_text():
+        """Everything every user ever did in /settings, most active explorers first."""
+        conn = get_db_connection()
+        if not conn:
+            return None
+        try:
+            with conn.cursor() as cur:
+                cur.execute("SELECT user_id, key, old_value, new_value, action, changed_at FROM user_settings_log ORDER BY user_id, id")
+                log_rows = cur.fetchall()
+                cur.execute("SELECT user_id, key, value FROM user_settings")
+                current_rows = cur.fetchall()
+                cur.execute("""
+                    SELECT DISTINCT ON (user_id) user_id, username, first_name, last_name
+                    FROM tasks
+                    WHERE username IS NOT NULL OR first_name IS NOT NULL OR last_name IS NOT NULL
+                    ORDER BY user_id, id DESC
+                """)
+                names = {r["user_id"]: r for r in cur.fetchall()}
+            conn.commit()
+        finally:
+            conn.close()
+
+        history, current = {}, {}
+        for r in log_rows:
+            history.setdefault(r["user_id"], []).append(r)
+        for r in current_rows:
+            if r["key"] in USER_SETTING_DEFAULTS and str(r["value"]) != str(USER_SETTING_DEFAULTS[r["key"]]):
+                current.setdefault(r["user_id"], {})[r["key"]] = r["value"]
+
+        users = set(history) | set(current)
+        if not users:
+            return "No one has used /settings yet."
+
+        ordered = sorted(users, key=lambda u: (-len(history.get(u, [])), u))
+        lines = [f"Full settings report: {len(users)} user(s), most active first", ""]
+        for uid in ordered:
+            n = names.get(uid) or {}
+            full = " ".join(x for x in (n.get("first_name"), n.get("last_name")) if x) or "(name unknown)"
+            uname = f"@{n['username']}" if n.get("username") else "(no username)"
+            events = history.get(uid, [])
+            lines.append(f"{full} | {uname} | id {uid} | {len(events)} change(s) logged")
+            now_state = current.get(uid, {})
+            if now_state:
+                lines.append("   Now: " + "; ".join(f"{k}={_describe_setting_value(k, v)}" for k, v in now_state.items()))
+            else:
+                lines.append("   Now: all defaults")
+            if not events and now_state:
+                lines.append("   (changed before change logging started)")
+            for e in events:
+                when = e["changed_at"].strftime("%Y-%m-%d %H:%M")
+                if e["action"] == "reset":
+                    lines.append(f"   - {when} RESET {e['key']} (was {_describe_setting_value(e['key'], e['old_value'])})")
+                else:
+                    lines.append(
+                        f"   - {when} {e['key']}: {_describe_setting_value(e['key'], e['old_value'])}"
+                        f" -> {_describe_setting_value(e['key'], e['new_value'])}"
+                    )
+            lines.append("")
+        return "\n".join(lines)
+
     @bot.message_handler(commands=['settings', 'setting'])
     def settings_command(message):
         user_id = message.from_user.id
+        parts = (message.text or "").split(maxsplit=1)
+        sub = parts[1].strip().lower() if len(parts) == 2 else ""
+        if sub in ("report", "fullreport", "all"):
+            if int(user_id) not in ADMIN_USER_ID:
+                send_temp_message(message.chat.id, f"❌ /settings {sub} is for admins only.", user_id)
+                return
+            try:
+                report = _settings_report_text() if sub == "report" else _settings_fullreport_text()
+            except Exception as error:
+                print(f"[SETTINGS REPORT] {error}")
+                send_temp_message(message.chat.id, "⚠️ Could not build the report. Try again.", user_id)
+                return
+            if report is None:
+                send_temp_message(message.chat.id, "⚠️ Database error. Try again.", user_id)
+                return
+            # Chat messages like /logs, split between users so no entry is cut in half.
+            chunk = ""
+            for block in report.split("\n\n"):
+                if chunk and len(chunk) + len(block) + 2 > TELEGRAM_MAX_LEN:
+                    send_task_message(message.chat.id, chunk, user_id)
+                    chunk = ""
+                chunk += block + "\n\n"
+            if chunk.strip():
+                send_task_message(message.chat.id, chunk, user_id)
+            return
         text, markup = _settings_main(user_id)
         try:
             bot.send_message(message.chat.id, text, reply_markup=markup, parse_mode="HTML")
