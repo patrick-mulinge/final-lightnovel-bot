@@ -1203,6 +1203,7 @@ def user_at_headed_cap(cur, user_id):
     return n >= S4_USER_CAP
 
 
+CF_HANDOFF_MISSING_PCT = int(os.environ.get("CF_HANDOFF_MISSING_PCT", "50") or 50)
 CF_HANDOFF_FAILURES = int(os.environ.get("CF_HANDOFF_FAILURES", "2") or 2)
 
 
@@ -2143,7 +2144,7 @@ def _crawl_v4_with_progress_impl(
     successful_chapter_ids = set()
     chapter_image_ids = []
 
-    cf_fail_count = {"n": 0}
+    cf_fail_count = {"n": 0, "ok": 0}
     cf_fail_lock = threading.Lock()
 
     def download_chapter_batch(chapter_ids, serial=False):
@@ -2159,9 +2160,18 @@ def _crawl_v4_with_progress_impl(
             # Two Cloudflare failures on a worker without a real browser: stop now and
             # hand the task to the headed VPS instead of burning 20 minutes retrying.
             try:
-                return ctx.crawler.fetch_chapter(*args, **kwargs)
+                result = ctx.crawler.fetch_chapter(*args, **kwargs)
+                try:
+                    if result is not None and result.is_available:
+                        cf_fail_count["ok"] += 1
+                except Exception:
+                    pass
+                return result
             except Exception as fetch_error:
-                if cf_error_kind(str(fetch_error)) and not getattr(cancel_event, "cf_handoff", None):
+                # Only while NOTHING has downloaded yet. If other chapters come through,
+                # the site is mostly open and just a few chapters are protected: keep going.
+                if (cf_error_kind(str(fetch_error)) and cf_fail_count["ok"] == 0
+                        and not getattr(cancel_event, "cf_handoff", None)):
                     with cf_fail_lock:
                         cf_fail_count["n"] += 1
                         reached = cf_fail_count["n"] >= CF_HANDOFF_FAILURES
@@ -2280,6 +2290,24 @@ def _crawl_v4_with_progress_impl(
             f"[CHAPTER] {len(failed_chapter_ids)} chapter(s) failed and will be skipped: "
             f"{failed_chapter_ids}"
         )
+
+    # Nothing (or only Cloudflare failures) came through on a worker without a real
+    # browser: do NOT finish as "done with missing chapters" (that pins /retry here).
+    # Hand the task to the headed VPS that owns the site instead.
+    if failed_chapter_ids and not getattr(cancel_event, "cf_handoff", None):
+        missing_pct = 100 * len(failed_chapter_ids) / max(1, len(chapters))
+        # Hand off when most of the novel is missing. A few protected chapters among
+        # many good ones are delivered as a partial result; /retry fills them via the VPS.
+        if missing_pct >= CF_HANDOFF_MISSING_PCT and (cf_fail_count["n"] > 0 or missing_pct >= 100):
+            _target = cf_handoff_target(url)
+            if _target:
+                cancel_event.cf_handoff = _target
+                cancel_event.cf_error = (
+                    f"{len(failed_chapter_ids)}/{len(chapters)} chapters missing "
+                    f"({cf_fail_count['n']} Cloudflare failures)"
+                )
+                cancel_event.set()
+                raise Exception("Cancelled")
 
     if cancel_event.is_set():
         raise Exception("Cancelled")
@@ -6939,7 +6967,7 @@ if SERVER_ID == "s4":
         finally:
             conn.close()
 
-    def _queue_user_retry(user_id, chat_id, *, task_id=None, retry_url=None):
+    def _queue_user_retry(user_id, chat_id, *, task_id=None, retry_url=None, mode="same"):
         """
         Shared logic for /retry. Anyone may retry a completed v4 task that still
         has missing chapters (or was hard-stopped) within the retry window.
@@ -7060,6 +7088,34 @@ if SERVER_ID == "s4":
                         (user_id, task['id']),
                     )
 
+                pin_server = task['server_id']
+                restart_elsewhere = (mode == "other")
+                if restart_elsewhere:
+                    orig_group = re.sub(r"-\d+$", "", pin_server or "")
+                    cur.execute("""
+                        SELECT DISTINCT regexp_replace(server_id, '-[0-9]+$', '') AS grp
+                        FROM servers
+                        WHERE status = 'online' AND last_heartbeat > NOW() - INTERVAL '45 seconds'
+                    """)
+                    live_all = sorted(r["grp"] for r in cur.fetchall() if r["grp"] != orig_group)
+                    if not live_all:
+                        conn.rollback()
+                        return False, (
+                            "❌ No other server is online right now, so the task can't be restarted "
+                            "elsewhere. Use the same-server retry, or try again later."
+                        )
+                    headed_live = [g for g in live_all if g in RETRY_SERVERS]
+                    owner = None
+                    try:
+                        owner = site_owner_group(task['url'])
+                    except Exception:
+                        pass
+                    if owner in live_all:
+                        pin_server = owner
+                    elif headed_live and orig_group not in RETRY_SERVERS:
+                        pin_server = headed_live[0]
+                    else:
+                        pin_server = live_all[0]
                 # Prefer original server (cache lives there); clear completed_at so it runs again.
                 cur.execute("""
                     UPDATE tasks
@@ -7070,7 +7126,7 @@ if SERVER_ID == "s4":
                         retry_expires_at=COALESCE(retry_expires_at, NOW() + (%s * INTERVAL '1 hour')),
                         error=NULL
                     WHERE id=%s;
-                """, (user_id, task['server_id'], USER_RETRY_WINDOW_HOURS, task['id']))
+                """, (user_id, pin_server, USER_RETRY_WINDOW_HOURS, task['id']))
                 conn.commit()
         except Exception as error:
             try:
@@ -7082,10 +7138,68 @@ if SERVER_ID == "s4":
         finally:
             conn.close()
 
+        if mode == "other":
+            return True, (
+                f"🔁 Task {task['id']} will restart from scratch on server {pin_server} "
+                "after it finishes its current download."
+            )
         return True, (
             f"🔁 Retry queued for Task {task['id']}. "
             f"It will run next on {task['server_id']} after that server finishes its current download."
         )
+
+    retry_choices = {}   # token -> {"user_id","chat_id","task_id","url","expires"}
+
+    def _ask_retry_mode(user_id, chat_id, *, task_id=None, retry_url=None):
+        now = time.time()
+        for key in [k for k, v in retry_choices.items() if v["expires"] < now]:
+            retry_choices.pop(key, None)
+        token = os.urandom(4).hex()
+        retry_choices[token] = {
+            "user_id": user_id, "chat_id": chat_id,
+            "task_id": task_id, "url": retry_url, "expires": now + 600,
+        }
+        what = f"Task {task_id}" if task_id is not None else retry_url
+        markup = telebot.types.InlineKeyboardMarkup()
+        markup.row(telebot.types.InlineKeyboardButton(
+            "⚡ Retry missing chapters (same server, fast)", callback_data=f"rtry:{token}:s"))
+        markup.row(telebot.types.InlineKeyboardButton(
+            "☁️ Restart on another server (Cloudflare)", callback_data=f"rtry:{token}:o"))
+        bot.send_message(
+            chat_id,
+            f"How do you want to retry {what}?\n\n"
+            "⚡ Same server: only the missing chapters are downloaded again, the rest is kept.\n"
+            "☁️ Another server: the whole task restarts from scratch on a different server. "
+            "Pick this if you think the missing chapters are Cloudflare protected.",
+            reply_markup=markup,
+        )
+
+    @bot.callback_query_handler(func=lambda call: (call.data or "").startswith("rtry:"))
+    def handle_retry_choice(call):
+        try:
+            _, token, mode_key = call.data.split(":")
+        except ValueError:
+            bot.answer_callback_query(call.id)
+            return
+        choice = retry_choices.get(token)
+        if not choice or choice["expires"] < time.time():
+            bot.answer_callback_query(call.id, "This choice expired. Send /retry again.")
+            return
+        if call.from_user.id != choice["user_id"]:
+            bot.answer_callback_query(call.id, "This belongs to another user.")
+            return
+        retry_choices.pop(token, None)
+        ok, msg = _queue_user_retry(
+            choice["user_id"], choice["chat_id"],
+            task_id=choice["task_id"], retry_url=choice["url"],
+            mode="other" if mode_key == "o" else "same",
+        )
+        bot.answer_callback_query(call.id)
+        try:
+            bot.delete_message(call.message.chat.id, call.message.message_id)
+        except Exception:
+            pass
+        send_temp_message(choice["chat_id"], msg, choice["user_id"])
 
     @bot.message_handler(commands=['retry'])
     def retry_download(message):
@@ -7097,9 +7211,11 @@ if SERVER_ID == "s4":
         if len(parts) == 2:
             arg = parts[1].strip()
             if arg.isdigit():
-                ok, msg = _queue_user_retry(user_id, chat_id, task_id=int(arg))
+                _ask_retry_mode(user_id, chat_id, task_id=int(arg))
+                return
             elif arg.startswith("http"):
-                ok, msg = _queue_user_retry(user_id, chat_id, retry_url=arg)
+                _ask_retry_mode(user_id, chat_id, retry_url=arg)
+                return
             else:
                 send_temp_message(
                     chat_id,
@@ -7137,10 +7253,9 @@ if SERVER_ID == "s4":
 
         text = (message.text or "").strip()
         if text.isdigit():
-            ok, msg = _queue_user_retry(user_id, chat_id, task_id=int(text))
+            _ask_retry_mode(user_id, chat_id, task_id=int(text))
         else:
-            ok, msg = _queue_user_retry(user_id, chat_id, retry_url=text)
-        send_temp_message(chat_id, msg, user_id)
+            _ask_retry_mode(user_id, chat_id, retry_url=text)
 
     # ---------------------- DOWNLOAD COMMAND ----------------------
 
@@ -9606,7 +9721,7 @@ def process_tasks_loop(generation):
                         FROM tasks AS t
                         WHERE t.status = 'pending'
                           AND t.crawler_version = %s
-                          AND (NOT t.is_user_retry OR t.retry_server_id = %s)
+                          AND (NOT t.is_user_retry OR t.retry_server_id = ANY(%s))
                           AND (t.is_user_retry OR t.server_id IS NULL OR t.server_id != %s)
                           {limited_site_block_sql("t")}
                           {task_hold_guard_sql("t")}
@@ -9627,7 +9742,7 @@ def process_tasks_loop(generation):
                             t.id ASC
                         LIMIT 60
                         FOR UPDATE SKIP LOCKED
-                    """, (ALLOWED_CRAWLER, SERVER_ID, SERVER_ID))
+                    """, (ALLOWED_CRAWLER, CLAIM_KEYS, SERVER_ID))
 
                     # Cloudflare sites go to the headed VPS that owns them; see task_allowed_here().
                     task = next(
