@@ -349,6 +349,10 @@ SERVER_GROUP = (os.environ.get("SERVER_GROUP") or re.sub(r"-\d+$", "", SERVER_ID
 # list, but should set the same value so scans that fail on them are routed to the right VPS.
 RETRY_SERVERS = [x.strip() for x in (os.environ.get("RETRY_SERVERS") or ("s4,s5" if S4_VENV else "s4")).split(",") if x.strip()]
 IS_RETRY_WORKER = SERVER_GROUP in RETRY_SERVERS
+# Two-tier deployment: RETRY_SERVERS is set (Docker workers) or this is a headed VPS. In it,
+# sites behind a Cloudflare challenge are downloaded only on the headed VPS that owns them.
+# Docker workers cannot pass those checks and would burn 20+ minutes failing chapter by chapter.
+HEADED_ROUTING = bool(os.environ.get("RETRY_SERVERS")) or (os.environ.get("LNCRAWL_S4") == "1")
 # Retry workers (s4, s5) only take work that failed elsewhere. In TEST_BOT mode
 # there are no Docker workers on the test tables, so default to off there.
 _ro = (os.environ.get("RETRY_ONLY") or "").strip().lower()
@@ -1142,7 +1146,7 @@ def get_url_host(url: str):
 # retries for a site should always run on the same retry VPS. The VPS is picked by a hash of
 # the domain among the retry VPSes that are online right now (all servers compute the same
 # answer). If a VPS stops sending heartbeats, its sites move to the one that is left.
-_group_cache = {"at": 0.0, "groups": []}
+_group_cache = {"at": 0.0, "groups": [], "any_live": False}
 
 
 def _live_retry_groups():
@@ -1166,10 +1170,56 @@ def _live_retry_groups():
         finally:
             conn.close()
     groups = sorted(g for g in set(RETRY_SERVERS) if g in live or g == SERVER_GROUP)
+    any_live = any(g in live for g in RETRY_SERVERS)
     if not groups:
         groups = sorted(set(RETRY_SERVERS)) or [PREVIEW_RETRY_SERVER]
-    _group_cache.update(at=now, groups=groups)
+    _group_cache.update(at=now, groups=groups, any_live=any_live)
     return list(groups)
+
+
+S4_USER_CAP = int(os.environ.get("S4_USER_CAP", "1") or 1)
+
+
+def user_at_headed_cap(cur, user_id):
+    """True when this user already has S4_USER_CAP tasks running on the headed VPSes.
+    Only enforced on the headed VPSes themselves; admins are exempt."""
+    if not S4_VENV or S4_USER_CAP <= 0:
+        return False
+    try:
+        if int(user_id) in ADMIN_USER_ID:
+            return False
+    except (TypeError, ValueError):
+        pass
+    cur.execute(
+        """
+        SELECT COUNT(*) AS n FROM tasks
+        WHERE user_id=%s AND status='running'
+          AND regexp_replace(COALESCE(server_id, ''), '-[0-9]+$', '') = ANY(%s)
+        """,
+        (user_id, RETRY_SERVERS),
+    )
+    row = cur.fetchone()
+    n = row["n"] if isinstance(row, dict) else row[0]
+    return n >= S4_USER_CAP
+
+
+CF_HANDOFF_FAILURES = int(os.environ.get("CF_HANDOFF_FAILURES", "2") or 2)
+
+
+def cf_handoff_target(url):
+    """Headed VPS group that should take this site over, or None when this worker
+    should just keep going (it is a headed VPS itself, no headed VPS is online, or
+    headed routing is off)."""
+    if S4_VENV or not HEADED_ROUTING:
+        return None
+    try:
+        _live_retry_groups()
+        if not _group_cache.get("any_live"):
+            return None
+        owner = site_owner_group(url)
+    except Exception:
+        return None
+    return owner if owner and owner != SERVER_GROUP else None
 
 
 def site_owner_group(url_or_domain) -> str:
@@ -1181,6 +1231,30 @@ def site_owner_group(url_or_domain) -> str:
     if len(groups) == 1:
         return groups[0]
     return groups[int(hashlib.md5(domain.encode("utf-8")).hexdigest(), 16) % len(groups)]
+
+
+def task_allowed_here(url: str) -> bool:
+    """May this server start a download for *url*?
+
+    Ordinary sites: any server. Sites known to sit behind a Cloudflare challenge: only the
+    headed VPS that owns the site. If no headed VPS is online, anyone may try (the old behaviour),
+    so a task never waits forever.
+    """
+    if not HEADED_ROUTING or not is_cf_protected(url):
+        return True
+    if os.environ.get("LNCRAWL_S4") == "1":
+        return site_owner_group(url) == SERVER_GROUP
+    _live_retry_groups()
+    return not _group_cache.get("any_live", False)
+
+
+def may_claim_pending(row) -> bool:
+    if row.get("is_user_retry"):
+        return True            # already pinned to the right slot by the query
+    if RETRY_ONLY:
+        # Headed retry workers take no ordinary work, only Cloudflare sites they own.
+        return HEADED_ROUTING and is_cf_protected(row["url"]) and site_owner_group(row["url"]) == SERVER_GROUP
+    return task_allowed_here(row["url"])
 
 
 # ---------------------- GOOGLE SHARE / SHORT LINK RESOLVE ----------------------
@@ -2069,6 +2143,9 @@ def _crawl_v4_with_progress_impl(
     successful_chapter_ids = set()
     chapter_image_ids = []
 
+    cf_fail_count = {"n": 0}
+    cf_fail_lock = threading.Lock()
+
     def download_chapter_batch(chapter_ids, serial=False):
         """
         Returns IDs of chapters that failed during this one download pass.
@@ -2078,13 +2155,31 @@ def _crawl_v4_with_progress_impl(
 
         batches = ([chapter_id] for chapter_id in chapter_ids) if serial else [chapter_ids]
 
+        def guarded_fetch(*args, **kwargs):
+            # Two Cloudflare failures on a worker without a real browser: stop now and
+            # hand the task to the headed VPS instead of burning 20 minutes retrying.
+            try:
+                return ctx.crawler.fetch_chapter(*args, **kwargs)
+            except Exception as fetch_error:
+                if cf_error_kind(str(fetch_error)) and not getattr(cancel_event, "cf_handoff", None):
+                    with cf_fail_lock:
+                        cf_fail_count["n"] += 1
+                        reached = cf_fail_count["n"] >= CF_HANDOFF_FAILURES
+                    if reached:
+                        target = cf_handoff_target(url)
+                        if target:
+                            cancel_event.cf_handoff = target
+                            cancel_event.cf_error = f"{type(fetch_error).__name__}: {fetch_error}"
+                            cancel_event.set()
+                raise
+
         for batch in batches:
             if cancel_event.is_set():
                 raise Exception("Cancelled")
 
             futures = {
                 crawler.taskman.submit_task(
-                    ctx.crawler.fetch_chapter,
+                    guarded_fetch,
                     user.id,
                     chapter_id,
                     custom=crawler,
@@ -9470,14 +9565,28 @@ def process_tasks_loop(generation):
                           AND (t.server_id IS NULL OR regexp_replace(t.server_id, '-[0-9]+$', '') != %s)
                           {limited_site_block_sql("t")}
                           {task_hold_guard_sql("t")}
-                        ORDER BY t.id ASC
+                        ORDER BY
+                            CASE
+                                WHEN (
+                                    SELECT COUNT(*)
+                                    FROM tasks AS user_tasks
+                                    WHERE user_tasks.user_id = t.user_id
+                                      AND user_tasks.status IN ('done', 'running', 'upload_failed')
+                                      AND user_tasks.created_at >= NOW() - INTERVAL '1 day'
+                                ) < 2
+                                THEN 0
+                                ELSE 1
+                            END,
+                            t.id ASC
                         LIMIT 25
                         FOR UPDATE OF t SKIP LOCKED
                     """, (ALLOWED_CRAWLER, SERVER_GROUP))
 
                     # Only the VPS that owns the site retries it (same IP and cache every time).
                     task = next(
-                        (row for row in cur.fetchall() if site_owner_group(row["url"]) == SERVER_GROUP),
+                        (row for row in cur.fetchall()
+                         if site_owner_group(row["url"]) == SERVER_GROUP
+                         and not user_at_headed_cap(cur, row["user_id"])),
                         None,
                     )
 
@@ -9499,7 +9608,6 @@ def process_tasks_loop(generation):
                           AND t.crawler_version = %s
                           AND (NOT t.is_user_retry OR t.retry_server_id = %s)
                           AND (t.is_user_retry OR t.server_id IS NULL OR t.server_id != %s)
-                          {TASK_RETRY_ONLY_SQL}
                           {limited_site_block_sql("t")}
                           {task_hold_guard_sql("t")}
                         ORDER BY
@@ -9517,11 +9625,16 @@ def process_tasks_loop(generation):
                                 ELSE 1
                             END,
                             t.id ASC
-                        LIMIT 1
+                        LIMIT 60
                         FOR UPDATE SKIP LOCKED
                     """, (ALLOWED_CRAWLER, SERVER_ID, SERVER_ID))
 
-                    task = cur.fetchone()
+                    # Cloudflare sites go to the headed VPS that owns them; see task_allowed_here().
+                    task = next(
+                        (row for row in cur.fetchall()
+                         if may_claim_pending(row) and not user_at_headed_cap(cur, row["user_id"])),
+                        None,
+                    )
 
                 if not task:
                     conn.commit()
@@ -10324,6 +10437,45 @@ def crawl_task(task):
         if convert_msg["id"]:
             cleanup_bot_message(user_id, chat_id, convert_msg["id"])
 
+        handoff_to = getattr(cancel_event, "cf_handoff", None)
+        if handoff_to:
+            # Cloudflare blocked this worker twice: give the task to the headed VPS.
+            print(f"[CF HANDOFF] task={task_id} {url} -> {handoff_to} "
+                  f"({getattr(cancel_event, 'cf_error', '')[:200]})")
+            try:
+                mark_cf_protected(url, getattr(cancel_event, "cf_error", "Cloudflare"), "download")
+            except Exception as mark_err:
+                print(f"[CF HANDOFF] mark failed: {mark_err}")
+            conn = get_db_connection()
+            if conn:
+                try:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            """
+                            UPDATE tasks
+                            SET status='pending', run_id=NULL, completed_at=NULL,
+                                last_progress_at=NULL, is_user_retry=FALSE,
+                                retry_server_id=NULL
+                            WHERE id=%s AND status='running'
+                            """,
+                            (task_id,),
+                        )
+                    conn.commit()
+                finally:
+                    conn.close()
+            try:
+                send_task_message(
+                    chat_id,
+                    f"☁️ Task {task_id}: this site needs a real browser check. "
+                    "It was handed to a server that can do it, no action needed.\n\n"
+                    f"🔗 {url}",
+                    user_id,
+                )
+            except Exception as notify_err:
+                print(f"[CF HANDOFF NOTIFY] {notify_err}")
+            shutil.rmtree(temp_folder, ignore_errors=True)
+            return
+
         if str(e) == "Cancelled" and admin_halt.get("flag") and not hard_limit_hit.get("flag"):
             # Admin /pause or /stop: the row is already 'pending' (held ~2 min).
             # Chapter cache is kept; just drop the temp folder and free the worker.
@@ -10475,6 +10627,9 @@ def crawl_task(task):
                 )
         except Exception as notify_err:
             print(f"[NOTIFY ERROR] Task {task_id}: {notify_err}")
+        if cf_error_kind(str(e)):
+            # Remember the site so the next task for it goes to the headed VPS right away.
+            mark_cf_protected(url, f"{type(e).__name__}: {e}", "download")
         mark_failed(task_id, keep_retryable=bool(task.get("is_user_retry")))
         shutil.rmtree(temp_folder, ignore_errors=True)
         return
