@@ -2179,6 +2179,11 @@ def _crawl_v4_with_progress_impl(
                 stale_image_chapters.append(chapter_id)
 
     total = len(chapters)
+    try:
+        # Genres/tags for the Telegram caption (the EPUB already carries them as subjects).
+        cancel_event.novel_tags = [str(t).strip() for t in (novel.tags or []) if str(t).strip()]
+    except Exception:
+        pass
     successful_chapter_ids = set()
     chapter_image_ids = []
 
@@ -4842,7 +4847,7 @@ def send_message_with_retry(chat_id, text, parse_mode=None, max_retries=2, base_
     print(f"[MESSAGE FAILED] chat_id={chat_id}")
     return None
 
-def send_cover_post(chat_id, cover_source, display_title, source_url, crawler_version):
+def send_cover_post(chat_id, cover_source, display_title, source_url, crawler_version, tags=None):
     safe_title = html.escape(display_title)
     safe_url = html.escape(source_url, quote=True)
 
@@ -4850,6 +4855,25 @@ def send_cover_post(chat_id, cover_source, display_title, source_url, crawler_ve
         f"📖 <b>Novel:</b> {safe_title}\n"
         f'🌐 <b>Source:</b> <a href="{safe_url}">{safe_url}</a>'
     )
+    # Genres/tags as hashtags ("Friends to Lovers" -> #Friends_To_Lovers), as many as fit.
+    # Telegram counts the visible text of a photo caption, limit 1024.
+    visible_len = len(f"📖 Novel: {display_title}\n🌐 Source: {source_url}")
+    hashtags, seen = [], set()
+    for raw_tag in (tags or []):
+        words = re.findall(r"[^\W_]+", str(raw_tag), flags=re.UNICODE)
+        tag = "_".join(w[:1].upper() + w[1:] for w in words if w)
+        if not tag or tag.lower() in seen:
+            continue
+        seen.add(tag.lower())
+        hashtags.append("#" + tag)
+    line = ""
+    for hashtag in hashtags:
+        candidate = f"{line} {hashtag}" if line else f"🏷 {hashtag}"
+        if visible_len + 1 + len(candidate) > 1000:
+            break
+        line = candidate
+    if line:
+        caption += "\n" + line
 
     if cover_source:
         for attempt in range(1, 3):
@@ -10404,7 +10428,8 @@ def crawl_task(task):
         def _send():
             try:
                 cover_msg = send_cover_post(
-                    chat_id, info["cover_source"], display, url, task["crawler_version"]
+                    chat_id, info["cover_source"], display, url, task["crawler_version"],
+                    tags=getattr(cancel_event, "novel_tags", None),
                 )
                 if cover_msg:
                     early["msg_ids"].append(cover_msg.message_id)
@@ -11061,6 +11086,7 @@ def crawl_task(task):
                 display_title,
                 url,
                 task["crawler_version"],
+                tags=getattr(cancel_event, "novel_tags", None),
             )
             if cover_msg:
                 message_ids_to_forward.append(cover_msg.message_id)
@@ -11187,6 +11213,7 @@ def crawl_task(task):
                                 display_title,
                                 url,
                                 task["crawler_version"],
+                                tags=getattr(cancel_event, "novel_tags", None),
                             )
                             if not group_cover:
                                 print(f"[GROUP COVER FAILED] task={task['id']} group={group_id}")
