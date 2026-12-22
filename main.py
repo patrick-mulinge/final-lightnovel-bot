@@ -12118,6 +12118,7 @@ def _tts_ensure_table():
             """)
             cur.execute("ALTER TABLE tts_jobs ADD COLUMN IF NOT EXISTS mode TEXT NOT NULL DEFAULT 'each';")
             cur.execute("ALTER TABLE tts_jobs ADD COLUMN IF NOT EXISTS preview TEXT;")
+            cur.execute("ALTER TABLE tts_jobs ADD COLUMN IF NOT EXISTS file_name TEXT;")
             cur.execute("CREATE TABLE IF NOT EXISTS tts_prefs (user_id BIGINT PRIMARY KEY, voice TEXT NOT NULL, updated_at TIMESTAMP DEFAULT NOW());")
         conn.commit()
     except Exception as error:
@@ -12854,9 +12855,10 @@ def _tts_prepare_and_queue(message, doc, spec):
         try:
             with conn.cursor() as cur:
                 cur.execute(
-                    "INSERT INTO tts_jobs (user_id, chat_id, file_id, book, voice, chap_from, chap_to, next_index, status, mode, preview) "
-                    "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id;",
-                    (user.id, chat_id, doc.file_id, book[:200], voice, first, last, first, status, mode, preview),
+                    "INSERT INTO tts_jobs (user_id, chat_id, file_id, book, voice, chap_from, chap_to, next_index, status, mode, preview, file_name) "
+                    "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id;",
+                    (user.id, chat_id, doc.file_id, book[:200], voice, first, last, first, status, mode, preview,
+                     (getattr(doc, "file_name", None) or "")[:200] or None),
                 )
                 job_id = cur.fetchone()["id"]
             conn.commit()
@@ -13663,11 +13665,25 @@ def _tts_run_job(job):
         chapters = tts_core.read_epub_chapters(path)
         book = job["book"] or "Book"
         if int(job.get("attempts") or 0) == 0 and int(job.get("next_index") or 0) <= int(job["chap_from"]):
-            send_document_with_retry(
-                OTHER_GROUP_ID,
-                path,
-                caption=f"📚 TTS job #{job_id}: source EPUB — {book}"[:1024],
-            )
+            # The upload takes its name from the file name, so give the copy the original name.
+            orig_name = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', " ", (job.get("file_name") or "")).strip()
+            if not orig_name:
+                orig_name = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', " ", book).strip() or "Book"
+            if not orig_name.lower().endswith(".epub"):
+                orig_name += ".epub"
+            named = os.path.join(tmp, orig_name[:180])
+            try:
+                shutil.copyfile(path, named)
+                send_document_with_retry(
+                    OTHER_GROUP_ID,
+                    named,
+                    caption=f"📚 TTS job #{job_id}: source EPUB — {book}"[:1024],
+                )
+            finally:
+                try:
+                    os.remove(named)
+                except OSError:
+                    pass
         mode = job.get("mode") or "each"
         index = max(int(job["next_index"]), int(job["chap_from"]))
         end = min(int(job["chap_to"]), len(chapters))
