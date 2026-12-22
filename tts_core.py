@@ -237,7 +237,12 @@ def split_text(text: str, limit: int = CHUNK_CHARS) -> List[str]:
     return chunks
 
 
-async def _synth_chunk(text: str, voice: str, rate: str) -> bytes:
+async def _synth_chunk(
+    text: str,
+    voice: str,
+    rate: str,
+    on_retry: Optional[Callable[[Exception], None]] = None,
+) -> bytes:
     import edge_tts  # imported late: the module also loads where it is not installed
 
     last: Optional[Exception] = None
@@ -250,8 +255,14 @@ async def _synth_chunk(text: str, voice: str, rate: str) -> bytes:
             if data:
                 return bytes(data)
             last = TTSError("The voice service returned no audio.")
+            print(f"[TTS] retry: {last}")
+            if on_retry:
+                on_retry(last)
         except Exception as error:  # network hiccups, throttling
             last = error
+            print(f"[TTS] retry: {error}")
+            if on_retry:
+                on_retry(error)
         await asyncio.sleep(2 * (attempt + 1))
     raise TTSError(f"The voice service failed: {last}")
 
@@ -263,6 +274,7 @@ async def synth_chapter(
     out_path: str,
     rate: str = "+0%",
     should_stop: Optional[Callable[[], bool]] = None,
+    on_retry: Optional[Callable[[Exception], None]] = None,
 ) -> int:
     """Write the chapter as an MP3. Returns the size in bytes."""
     body = clean_for_speech(text)
@@ -277,7 +289,7 @@ async def synth_chapter(
         async with sem:
             if should_stop and should_stop():
                 raise TTSError("Stopped.")
-            return await _synth_chunk(chunk, voice, rate)
+            return await _synth_chunk(chunk, voice, rate, on_retry)
 
     parts = await asyncio.gather(*(one(c) for c in chunks))
     tmp = out_path + ".part"

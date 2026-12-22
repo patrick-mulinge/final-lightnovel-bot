@@ -12156,6 +12156,12 @@ def _tts_redact(text):
     return text
 
 
+def _tts_notify_admins_retry(error):
+    message = f"[TTS] retry: {_tts_redact(error)}"
+    for admin_id in ADMIN_USER_ID:
+        safe_send_message(admin_id, message)
+
+
 def _tts_resolve_local_path(path):
     if path and os.path.isfile(path):
         return path
@@ -12802,7 +12808,7 @@ def _tts_send_preview(chat_id, job_id, chapters, sample_at, voice, book, first, 
     path = os.path.join(tempfile.gettempdir(), f"tts_prev_{job_id}_{uuid.uuid4().hex[:6]}.mp3")
     try:
         safe_send_message(chat_id, f"🎙 Making a {TTS_PREVIEW_WORDS}-word sample of chapter {sample_at}…")
-        asyncio.run(tts_core.synth_chapter(title, text, voice, path))
+        asyncio.run(tts_core.synth_chapter(title, text, voice, path, on_retry=_tts_notify_admins_retry))
         outside = "" if first <= sample_at <= last else f" Your audio will be chapters {first}-{last}; this sample is only the voice."
         caption = (
             f"First {TTS_PREVIEW_WORDS} words of chapter {sample_at}: {title}.{outside}\n"
@@ -13126,7 +13132,10 @@ if TTS_ENABLED and SERVER_ID == "s4":
         def _sample():
             path = os.path.join(tempfile.gettempdir(), f"tts_sample_{uuid.uuid4().hex[:8]}.mp3")
             try:
-                asyncio.run(tts_core.synth_chapter("", tts_core.SAMPLE_TEXT, tts_core.VOICES[key], path))
+                asyncio.run(tts_core.synth_chapter(
+                    "", tts_core.SAMPLE_TEXT, tts_core.VOICES[key], path,
+                    on_retry=_tts_notify_admins_retry,
+                ))
                 markup = telebot.types.InlineKeyboardMarkup()
                 markup.row(telebot.types.InlineKeyboardButton(
                     f"✅ Use {tts_core.VOICE_LABELS[key].split(' · ')[0]}", callback_data=f"ttsu:{key}"))
@@ -13389,7 +13398,10 @@ def _tts_resend_preview(job_id):
     text = job.get("preview") or tts_core.SAMPLE_TEXT
     path = os.path.join(tempfile.gettempdir(), f"tts_prev_{job_id}_{uuid.uuid4().hex[:6]}.mp3")
     try:
-        asyncio.run(tts_core.synth_chapter("Sample", text, job["voice"], path))
+        asyncio.run(tts_core.synth_chapter(
+            "Sample", text, job["voice"], path,
+            on_retry=_tts_notify_admins_retry,
+        ))
         _tts_send_audio(
             job["chat_id"], path, "Voice sample", job.get("book") or "Book",
             f"Same {TTS_PREVIEW_WORDS} words, new voice: {_tts_voice_label(job['voice'])}.\n"
@@ -13495,6 +13507,7 @@ def _tts_run_job(job):
                     asyncio.run(tts_core.synth_chapter(
                         chapter["title"], chapter["text"], job["voice"], piece,
                         should_stop=lambda: _tts_job_status(job_id) != "running",
+                        on_retry=_tts_notify_admins_retry,
                     ))
                     if _tts_job_status(job_id) != "running":
                         return
