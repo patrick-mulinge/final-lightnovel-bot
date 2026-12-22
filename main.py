@@ -512,6 +512,7 @@ def setup_tasks_table():
             cur.execute("ALTER TABLE tasks ADD COLUMN IF NOT EXISTS is_user_retry BOOLEAN NOT NULL DEFAULT FALSE;")
             cur.execute("ALTER TABLE tasks ADD COLUMN IF NOT EXISTS retry_server_id TEXT;")
             cur.execute("ALTER TABLE tasks ADD COLUMN IF NOT EXISTS reserved_server_id TEXT;")
+            cur.execute("ALTER TABLE tasks ADD COLUMN IF NOT EXISTS pin_server TEXT;")
             cur.execute("ALTER TABLE tasks ADD COLUMN IF NOT EXISTS reserved_until TIMESTAMP;")
             cur.execute("ALTER TABLE tasks ADD COLUMN IF NOT EXISTS restart_count INTEGER DEFAULT 0;")
             cur.execute("ALTER TABLE tasks ADD COLUMN IF NOT EXISTS retry_expires_at TIMESTAMP;")
@@ -1209,13 +1210,16 @@ def _live_retry_groups():
     any_live = any(g in live for g in RETRY_SERVERS)
     if not groups:
         groups = sorted(set(RETRY_SERVERS)) or [PREVIEW_RETRY_SERVER]
-    _group_cache.update(at=now, groups=groups, any_live=any_live)
+    _group_cache.update(at=now, groups=groups, any_live=any_live, live=set(live))
     return list(groups)
 
 
 RESTART_RESERVE_MINUTES = int(os.environ.get("RESTART_RESERVE_MINUTES", "10") or 10)
 RESTART_REQUEUE_LIMIT = int(os.environ.get("RESTART_REQUEUE_LIMIT", "3") or 3)
 S4_USER_CAP = int(os.environ.get("S4_USER_CAP", "1") or 1)
+USER_MAX_RUNNING = int(os.environ.get("USER_MAX_RUNNING", "1") or 0)      # per non-admin user, all sites; 0 = off
+ADMIN_OVERFLOW_SECONDS = int(os.environ.get("ADMIN_OVERFLOW_SECONDS", "20") or 20)
+PIN_START_SERVER = os.environ.get("PIN_START_SERVER", "s4").strip()        # where /start <id> runs
 
 
 def user_at_headed_cap(cur, user_id):
@@ -1290,7 +1294,19 @@ def task_allowed_here(url: str) -> bool:
 def may_claim_pending(row) -> bool:
     if row.get("is_user_retry"):
         return True            # already pinned to the right slot by the query
+    pin = (row.get("pin_server") or "").strip()
+    if pin:
+        # An admin /start pinned this task to one server group, as long as it is online.
+        _live_retry_groups()
+        if pin in (_group_cache.get("live") or set()) or pin == SERVER_GROUP:
+            return SERVER_GROUP == pin
     if RETRY_ONLY:
+        # Admin tasks nobody else picked up in a few seconds: the headed VPS takes them.
+        try:
+            if int(row.get("user_id") or 0) in ADMIN_USER_ID and float(row.get("age_secs") or 0) >= ADMIN_OVERFLOW_SECONDS:
+                return True
+        except (TypeError, ValueError):
+            pass
         # Headed retry workers take no ordinary work, only Cloudflare sites they own.
         return HEADED_ROUTING and is_cf_protected(row["url"]) and site_owner_group(row["url"]) == SERVER_GROUP
     return task_allowed_here(row["url"])
@@ -1408,6 +1424,23 @@ def limited_site_block_sql(task_alias: str) -> str:
               AND {_sql_host_matches_domain(task_alias)}
               AND {_sql_host_matches_domain("run_t")}
         ))
+    """
+
+
+def user_running_cap_sql(task_alias: str) -> str:
+    """AND-clause for the worker pick queries: a non-admin user may only have
+    USER_MAX_RUNNING tasks running at once (all sites, all servers). Admins and
+    tasks an admin forced with /start are never held back."""
+    if USER_MAX_RUNNING <= 0:
+        return ""
+    admins = ",".join(str(int(a)) for a in ADMIN_USER_ID) or "0"
+    return f"""
+        AND (COALESCE({task_alias}.force_start, FALSE)
+             OR {task_alias}.user_id IN ({admins})
+             OR (SELECT COUNT(*) FROM tasks AS cap_t
+                 WHERE cap_t.user_id = {task_alias}.user_id
+                   AND cap_t.status = 'running'
+                   AND cap_t.id <> {task_alias}.id) < {int(USER_MAX_RUNNING)})
     """
 
 
@@ -9545,10 +9578,24 @@ def admin_start_task(task_id):
                 "UPDATE tasks SET force_start=FALSE WHERE id<>%s AND force_start",
                 (task_id,),
             )
+            # Run it on the browser server (s4) so it never waits behind the Docker workers.
+            pin = None
+            try:
+                _live_retry_groups()
+                live = _group_cache.get("live") or set()
+                if PIN_START_SERVER in live:
+                    pin = PIN_START_SERVER
+                else:
+                    pin = next((g for g in RETRY_SERVERS if g in live), None)
+            except Exception as route_error:
+                print(f"[ADMIN START] pin lookup failed: {route_error}")
+            cur.execute("UPDATE tasks SET pin_server=%s WHERE id=%s", (pin, task_id))
         conn.commit()
+        where = f"It will run on {pin} as soon as a slot there is free." if pin else (
+            "No browser server is online, so any free worker will take it.")
         return (
-            f"⏭ Task {task_id} marked next in line (one-shot). It skips the fairness order "
-            "and /limitsite wait. Use /pause on a running task if you need a worker free right away."
+            f"⏭ Task {task_id} marked next in line (one-shot). It skips the fairness order, "
+            f"the one-task-per-user limit and /limitsite wait. {where}"
         )
     except Exception as error:
         return f"❌ Could not start task {task_id}: {error}"
@@ -9652,7 +9699,7 @@ def admin_pause_task(task_id):
                 pass
     _notify_task_owner(
         row,
-        f"⏸ Task {task_id} was paused by an admin. It returns to the queue in about "
+        f"⏸ Task {task_id} was paused. It returns to the queue in about "
         f"{ADMIN_HOLD_SECONDS // 60} minutes and continues from the saved chapters.",
     )
     return (
@@ -9699,7 +9746,7 @@ def admin_cancel_task(task_id):
             ev.set()
         except Exception:
             pass
-    _notify_task_owner(row, f"❌ Task {task_id} was cancelled by an admin.")
+    _notify_task_owner(row, f"❌ Task {task_id} was cancelled.")
     return f"❌ Task {task_id} cancelled."
 
 
@@ -9754,9 +9801,9 @@ def task_admin_state_line(t):
         hold = 0
     if t.get("status") == "pending":
         if hold > 0:
-            return f"⏸ Paused by admin — back in queue in {int(hold)}s\n"
+            return f"⏸ Paused — back in queue in {int(hold)}s\n"
         if t.get("force_start"):
-            return "⏭ Next in line (admin)\n"
+            return "⏭ Next in line\n"
     return ""
 
 
@@ -9899,6 +9946,7 @@ def process_tasks_loop(generation):
                           AND NOT t.is_user_retry
                           AND (t.server_id IS NULL OR regexp_replace(t.server_id, '-[0-9]+$', '') != %s)
                           {limited_site_block_sql("t")}
+                          {user_running_cap_sql("t")}
                           {task_hold_guard_sql("t")}
                         ORDER BY
                             CASE
@@ -9937,13 +9985,14 @@ def process_tasks_loop(generation):
                 # 2️⃣ If no failed tasks (or not s2), pick a normal pending task
                 if not task:
                     cur.execute(f"""
-                        SELECT t.*
+                        SELECT t.*, EXTRACT(EPOCH FROM (NOW() - t.created_at)) AS age_secs
                         FROM tasks AS t
                         WHERE t.status = 'pending'
                           AND t.crawler_version = %s
                           AND (NOT t.is_user_retry OR t.retry_server_id = ANY(%s))
                           AND (t.is_user_retry OR t.server_id IS NULL OR t.server_id != %s)
                           {limited_site_block_sql("t")}
+                          {user_running_cap_sql("t")}
                           {task_hold_guard_sql("t")}
                           AND (t.reserved_server_id IS NULL
                                OR t.reserved_server_id = %s
@@ -9992,6 +10041,7 @@ def process_tasks_loop(generation):
                         run_id=%s,
                         force_start=FALSE,
                         hold_until=NULL,
+                        pin_server=NULL,
                         reserved_server_id=NULL,
                         reserved_until=NULL,
                         last_progress_at=NOW()

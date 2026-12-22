@@ -28,6 +28,8 @@ VENV_PY="./.venv-s4/bin/python"
 ENV_FILE="./s4.env"
 MARKER="./data/.s4_setup_done"
 DISPLAY_NUM="${DISPLAY_NUM:-100}"
+SCREEN_W="${S4_SCREEN_W:-1280}"
+SCREEN_H="${S4_SCREEN_H:-720}"
 VNC_PORT="${VNC_PORT:-5902}"
 NOVNC_PORT="${NOVNC_PORT:-6081}"
 export SOLVE_TOKEN_FILE="${SOLVE_TOKEN_FILE:-$PWD/data/solve-tokens.txt}"
@@ -147,9 +149,41 @@ start_xvfb() {
     return
   fi
   info "Starting Xvfb :${DISPLAY_NUM}"
-  nohup Xvfb ":${DISPLAY_NUM}" -screen 0 1280x720x24 -ac +extension GLX +render -noreset \
+  nohup Xvfb ":${DISPLAY_NUM}" -screen 0 ${SCREEN_W}x${SCREEN_H}x24 -ac +extension GLX +render -noreset \
     >>"${HOME}/xvfb-s4.log" 2>&1 &
   sleep 1
+}
+
+start_fitter() {
+  # No window manager runs on Xvfb, so Chrome opens at its default size in a
+  # corner. This loop stretches every Chrome window to fill the whole screen.
+  if ! command -v xdotool >/dev/null 2>&1; then
+    info "Installing xdotool (to fit the browser window to the screen)"
+    if command -v dnf >/dev/null 2>&1; then sudo dnf install -y xdotool >/dev/null 2>&1 || true
+    else sudo apt-get install -y xdotool >/dev/null 2>&1 || true; fi
+  fi
+  if ! command -v xdotool >/dev/null 2>&1; then
+    warn "xdotool not available: the solve window may stay small."
+    return
+  fi
+  if pgrep -f "s4-window-fit" >/dev/null 2>&1; then return; fi
+  local fit="${HOME}/s4-window-fit.sh"
+  cat > "$fit" <<FIT
+#!/usr/bin/env bash
+# s4-window-fit: stretch Chrome windows to the virtual screen
+export DISPLAY=:${DISPLAY_NUM}
+while true; do
+  for w in \$(xdotool search --onlyvisible --class chrom 2>/dev/null); do
+    g=\$(xdotool getwindowgeometry \$w 2>/dev/null | awk '/Geometry/{print \$2}')
+    if [ "\$g" != "${SCREEN_W}x${SCREEN_H}" ]; then
+      xdotool windowmove \$w 0 0 windowsize \$w ${SCREEN_W} ${SCREEN_H} 2>/dev/null
+    fi
+  done
+  sleep 1
+done
+FIT
+  chmod +x "$fit"
+  nohup "$fit" >/dev/null 2>&1 &
 }
 
 start_vnc() {
@@ -391,6 +425,7 @@ if [[ -z "${TZ:-}" ]]; then
 fi
 
 start_xvfb
+start_fitter
 start_vnc
 start_websockify
 

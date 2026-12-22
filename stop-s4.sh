@@ -16,6 +16,7 @@ if [[ "$1" == "--all" ]]; then
   rm -f data/tunnel.json
   pkill -f "websockify.*127.0.0.1:6081" 2>/dev/null
   pkill -f "x0vncserver -display :100" 2>/dev/null
+  pkill -f "s4-window-fit" 2>/dev/null
   pkill -f "Xvfb :100" 2>/dev/null
 fi
 # Chrome children outlive main.py and keep the profile locked ("browser exited immediately").
