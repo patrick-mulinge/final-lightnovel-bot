@@ -12147,6 +12147,15 @@ def _tts_outgoing_cap():
     return TTS_CLOUD_OUT_BYTES
 
 
+def _tts_redact(text):
+    """Strip the bot token from any string before showing it to a user or storing it."""
+    text = str(text or "")
+    if TOKEN:
+        text = text.replace(TOKEN, "[token]")
+        text = text.replace(f"bot{TOKEN}", "bot[token]")
+    return text
+
+
 def _tts_resolve_local_path(path):
     if path and os.path.isfile(path):
         return path
@@ -12203,22 +12212,17 @@ def _tts_fetch_file(file_id, dest):
             if os.path.isfile(dest) and os.path.getsize(dest) > 0:
                 return
         except Exception as error:
-            errors.append(f"file base: {error}")
+            errors.append(f"file base: {_tts_redact(error)}")
+            print(f"[TTS] file base download failed: {_tts_redact(error)}")
     try:
         _tts_http_download(path, dest)
     except Exception as error:
-        errors.append(str(error))
-        hint = ""
-        if os.path.isabs(path):
-            hint = (
-                " The local Bot API stores that file on its own disk (--local mode). "
-                "Run this bot on that same machine, mount the API data folder and set LOCAL_API_FILE_ROOT, "
-                "or serve that folder over HTTP and set LOCAL_FILE_BASE_URL."
-            )
-        detail = errors[-1] if errors else "download failed"
-        raise tts_core.TTSError(f"I couldn't download that file.{hint} ({detail})") from error
+        errors.append(_tts_redact(error))
+        print(f"[TTS] download failed: {_tts_redact(error)}")
+        # User sees a short message only. Local-API path hints stay in the log.
+        raise tts_core.TTSError("I couldn't download that file. Please resend.") from error
     if not os.path.isfile(dest) or os.path.getsize(dest) == 0:
-        raise tts_core.TTSError("The downloaded file was empty.")
+        raise tts_core.TTSError("I couldn't download that file. Please resend.")
 
 
 def _tts_duration(minutes):
@@ -12387,14 +12391,14 @@ def _tts_voice_picker(chat_id, user_id, page=0, edit_message=None):
     bot.send_message(chat_id, text, reply_markup=markup)
 
 
-def _tts_help():
+def _tts_help(is_admin=False):
     where = (
         "local Bot API (files up to 2000 MB)"
         if LOCAL_BOT_API_URL else
         "cloud Bot API (EPUB download 20 MB, audio send 50 MB)"
     )
     tasks = f", {TTS_DAILY_TASKS} jobs per 24h" if TTS_DAILY_TASKS else ""
-    return (
+    text = (
         "🔊 EPUB to audio\n\n"
         "Start:\n"
         "• Reply to an EPUB with /tts or /tts 1-50\n"
@@ -12409,11 +12413,26 @@ def _tts_help():
         f"Progress on a combined file updates every {TTS_PROGRESS_SECONDS}s.\n\n"
         "/ttsvoices — hear voices. Next shows more. The choice is remembered.\n"
         "/tts 1-10 guy — Guy for this job only.\n"
-        "/tts cancel — stop your job. /tts help — this message.\n\n"
+        "/tts cancel — stop your job. /tts cancel <id> — stop that job (yours"
+        + ("; admins: any" if is_admin else "")
+        + ").\n"
+        "/tts queue · /tts tasks — pending / running / confirm jobs\n"
+        "/tts help — this message.\n\n"
         f"Non-admins: {TTS_MAX_ACTIVE} job at a time, {TTS_MAX_CHAPTERS} chapters per job, "
         f"{TTS_DAILY_CHAPTERS} chapters per 24h{tasks}.\n"
         f"EPUB cap { _tts_incoming_cap_mb() } MB. Sending via {where}."
     )
+    if is_admin:
+        text += (
+            "\n\nAdmin:\n"
+            "/tts logs — recent finished / failed / cancelled\n"
+            "/tts status <id> — one job\n"
+            "/tts cancel <id> — cancel any user's job\n"
+            "/tts stop <id> · /tts pause <id> — release a running job back to the queue\n"
+            "/tts start <id> — ensure a job is pending (worker picks it next)\n"
+            "/tts continue <id> — re-queue a failed or cancelled job"
+        )
+    return text
 
 
 def _tts_range_label(state):
@@ -12501,17 +12520,45 @@ def _tts_begin(message, doc, text, caption=False):
     if not _tts_once(message):
         return
     chat_id = message.chat.id
+    is_admin = user.id in ADMIN_USER_ID
     text = _tts_clean_text(text)
-    if caption and text.lower() not in ("cancel", "help", "manual", "?"):
+    parts = text.split()
+    head = (parts[0].lower() if parts else "")
+    # Management subcommands (same idea as /queue /tasks /cancel /stop /start)
+    _tts_mgmt = (
+        "cancel", "help", "manual", "?", "queue", "tasks", "logs", "status",
+        "stop", "pause", "start", "continue", "download",
+    )
+    if head in _tts_mgmt:
+        _tts_wait.pop(chat_id, None)
+        if head in ("help", "manual", "?"):
+            return safe_send_message(chat_id, _tts_help(is_admin=is_admin))
+        if head == "cancel":
+            job_id = None
+            if len(parts) >= 2 and parts[1].isdigit():
+                job_id = int(parts[1])
+            return _tts_cancel(message, job_id=job_id)
+        if head in ("queue", "tasks"):
+            # Like /queue and /tasks: anyone can list active TTS jobs
+            return _tts_admin_queue(chat_id)
+        if head in ("logs", "status", "stop", "pause", "start", "continue", "download"):
+            if not is_admin:
+                return safe_send_message(chat_id, "❌ Access Denied.")
+            job_id = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else None
+            if head == "status":
+                return _tts_admin_status(chat_id, job_id)
+            if head == "logs":
+                return _tts_admin_logs(chat_id)
+            if head in ("stop", "pause"):
+                return _tts_admin_stop(chat_id, job_id)
+            if head in ("start", "download"):
+                return _tts_admin_start(chat_id, job_id)
+            if head == "continue":
+                return _tts_admin_continue(chat_id, job_id)
+    if caption and head not in ("cancel", "help", "manual", "?"):
         parsed, err = _tts_parse_args(text) if text else (None, None)
         if not text or err or not (parsed["explicit"] or parsed["voice"]):
             text = ""
-    low = text.lower()
-    if low == "cancel":
-        _tts_wait.pop(chat_id, None)
-        return _tts_cancel(message)
-    if low in ("help", "manual", "?"):
-        return safe_send_message(chat_id, _tts_help())
     ctype = getattr(message, "content_type", "text") or "text"
     state = _tts_wait.get(chat_id)
     if not state or state.get("user_id") != user.id:
@@ -12643,9 +12690,9 @@ def _tts_prepare_and_queue(message, doc, spec):
             chapters = tts_core.read_epub_chapters(path)
             book = tts_core.book_title(path) or (getattr(doc, "file_name", None) or "Book")
         except tts_core.TTSError as error:
-            return safe_send_message(chat_id, f"❌ {error}")
+            return safe_send_message(chat_id, f"❌ {_tts_redact(error)}")
         except Exception as error:
-            print(f"[TTS] read failed: {error}")
+            print(f"[TTS] read failed: {_tts_redact(error)}")
             return safe_send_message(chat_id, f"❌ I couldn't open that file ({type(error).__name__}).")
 
         total = len(chapters)
@@ -12763,9 +12810,10 @@ def _tts_send_preview(chat_id, job_id, chapters, sample_at, voice, book, first, 
         )
         _tts_send_audio(chat_id, path, f"Sample ch {sample_at}", book, caption, reply_markup=_tts_preview_markup(job_id))
     except Exception as error:
-        print(f"[TTS] preview failed: {error}")
-        _tts_force(job_id, status="failed", error=str(error)[:300])
-        safe_send_message(chat_id, f"❌ I couldn't make the voice sample ({error}). The job was not started.")
+        safe = _tts_redact(error)
+        print(f"[TTS] preview failed: {safe}")
+        _tts_force(job_id, status="failed", error=safe[:300])
+        safe_send_message(chat_id, f"❌ I couldn't make the voice sample ({safe}). The job was not started.")
     finally:
         try:
             os.remove(path)
@@ -12773,22 +12821,276 @@ def _tts_send_preview(chat_id, job_id, chapters, sample_at, voice, book, first, 
             pass
 
 
-def _tts_cancel(message):
+def _tts_cancel(message, job_id=None):
+    """Cancel own active job(s), or a specific id. Admins may cancel any id."""
+    chat_id = message.chat.id
+    user_id = message.from_user.id
+    is_admin = user_id in ADMIN_USER_ID
     conn = get_db_connection()
     if not conn:
-        return safe_send_message(message.chat.id, "❌ Database error.")
+        return safe_send_message(chat_id, "❌ Database error.")
+    try:
+        with conn.cursor() as cur:
+            if job_id is not None:
+                if is_admin:
+                    cur.execute(
+                        "UPDATE tts_jobs SET status='cancelled', error='cancelled by admin', updated_at=NOW() "
+                        "WHERE id=%s AND status IN ('pending','running','confirm') RETURNING id, user_id, chat_id;",
+                        (job_id,),
+                    )
+                else:
+                    cur.execute(
+                        "UPDATE tts_jobs SET status='cancelled', updated_at=NOW() "
+                        "WHERE id=%s AND user_id=%s AND status IN ('pending','running','confirm') "
+                        "RETURNING id, user_id, chat_id;",
+                        (job_id, user_id),
+                    )
+                rows = cur.fetchall()
+            else:
+                cur.execute(
+                    "UPDATE tts_jobs SET status='cancelled', updated_at=NOW() "
+                    "WHERE user_id=%s AND status IN ('pending','running','confirm') "
+                    "RETURNING id, user_id, chat_id;",
+                    (user_id,),
+                )
+                rows = cur.fetchall()
+        conn.commit()
+    except Exception as error:
+        conn.rollback()
+        print(f"[TTS] cancel: {error}")
+        return safe_send_message(chat_id, "❌ Database error.")
+    finally:
+        conn.close()
+    if not rows:
+        if job_id is not None:
+            return safe_send_message(
+                chat_id,
+                f"No active audio job #{job_id}." if is_admin else f"No active audio job #{job_id} of yours.",
+            )
+        return safe_send_message(chat_id, "You have no audio request running.")
+    ids = ", ".join(f"#{r['id']}" for r in rows)
+    safe_send_message(chat_id, f"🛑 Cancelled {ids}.")
+    # Notify the job owner when an admin cancels someone else's job.
+    if is_admin and job_id is not None:
+        for r in rows:
+            owner_chat = r.get("chat_id")
+            if owner_chat and int(owner_chat) != int(chat_id):
+                safe_send_message(owner_chat, f"🛑 Audio request #{r['id']} was cancelled by an admin.")
+
+
+def _tts_admin_queue(chat_id):
+    conn = get_db_connection()
+    if not conn:
+        return safe_send_message(chat_id, "❌ Database error.")
     try:
         with conn.cursor() as cur:
             cur.execute(
-                "UPDATE tts_jobs SET status='cancelled', updated_at=NOW() "
-                "WHERE user_id=%s AND status IN ('pending','running','confirm') RETURNING id;",
-                (message.from_user.id,),
+                "SELECT id, user_id, status, chap_from, chap_to, mode, next_index, voice, server_id, "
+                "created_at, updated_at FROM tts_jobs "
+                "WHERE status IN ('pending','running','confirm') ORDER BY id LIMIT 40;"
             )
-            n = len(cur.fetchall())
+            rows = cur.fetchall()
         conn.commit()
+    except Exception as error:
+        conn.rollback()
+        print(f"[TTS] queue: {error}")
+        return safe_send_message(chat_id, "❌ Database error.")
     finally:
         conn.close()
-    safe_send_message(message.chat.id, "🛑 Audio request cancelled." if n else "You have no audio request running.")
+    if not rows:
+        return safe_send_message(chat_id, "📭 TTS queue empty.")
+    lines = ["📋 TTS queue"]
+    for r in rows:
+        voice = (r.get("voice") or "")[-20:]
+        lines.append(
+            f"#{r['id']} u={r['user_id']} {r['status']} "
+            f"ch {r['chap_from']}-{r['chap_to']} next={r.get('next_index')} "
+            f"mode={r.get('mode')} srv={r.get('server_id') or '-'} {voice}"
+        )
+    safe_send_message(chat_id, "\n".join(lines)[:3900])
+
+
+def _tts_admin_logs(chat_id):
+    conn = get_db_connection()
+    if not conn:
+        return safe_send_message(chat_id, "❌ Database error.")
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id, user_id, status, chap_from, chap_to, error, updated_at FROM tts_jobs "
+                "WHERE status IN ('done','failed','cancelled') ORDER BY updated_at DESC LIMIT 30;"
+            )
+            rows = cur.fetchall()
+        conn.commit()
+    except Exception as error:
+        conn.rollback()
+        print(f"[TTS] logs: {error}")
+        return safe_send_message(chat_id, "❌ Database error.")
+    finally:
+        conn.close()
+    if not rows:
+        return safe_send_message(chat_id, "No recent TTS jobs.")
+    lines = ["📜 TTS logs (latest)"]
+    for r in rows:
+        err = (r.get("error") or "")[:60]
+        lines.append(
+            f"#{r['id']} u={r['user_id']} {r['status']} "
+            f"ch {r['chap_from']}-{r['chap_to']} {err}"
+        )
+    safe_send_message(chat_id, "\n".join(lines)[:3900])
+
+
+def _tts_admin_status(chat_id, job_id):
+    if job_id is None:
+        return safe_send_message(chat_id, "Usage: /tts status <id>")
+    job = _tts_get_job(job_id)
+    if not job:
+        return safe_send_message(chat_id, f"No job #{job_id}.")
+    keys = (
+        "id", "user_id", "chat_id", "status", "chap_from", "chap_to", "mode",
+        "next_index", "voice", "server_id", "run_id", "attempts", "error",
+        "created_at", "updated_at",
+    )
+    lines = [f"🔎 TTS job #{job_id}"]
+    for k in keys:
+        if k in job and job[k] is not None:
+            lines.append(f"{k}: {_tts_redact(job[k]) if k == 'error' else job[k]}")
+    safe_send_message(chat_id, "\n".join(lines)[:3900])
+
+
+def _tts_admin_stop(chat_id, job_id):
+    """Like /pause|/stop: release a running TTS job back to the queue (resume from next_index)."""
+    if job_id is None:
+        return safe_send_message(
+            chat_id,
+            "Usage: /tts stop <id>  (or /tts pause <id>)\n"
+            "Releases a running job back to pending; it resumes from the last sent chapter.",
+        )
+    conn = get_db_connection()
+    if not conn:
+        return safe_send_message(chat_id, "❌ Database error.")
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "UPDATE tts_jobs SET status='pending', server_id=NULL, run_id=NULL, "
+                "error='paused by admin', updated_at=NOW() "
+                "WHERE id=%s AND status IN ('running','confirm') "
+                "RETURNING id, user_id, chat_id, status;",
+                (job_id,),
+            )
+            row = cur.fetchone()
+        conn.commit()
+    except Exception as error:
+        conn.rollback()
+        print(f"[TTS] stop: {error}")
+        return safe_send_message(chat_id, "❌ Database error.")
+    finally:
+        conn.close()
+    if not row:
+        job = _tts_get_job(job_id)
+        if not job:
+            return safe_send_message(chat_id, f"No job #{job_id}.")
+        return safe_send_message(
+            chat_id,
+            f"Job #{job_id} is {job.get('status')}, not running/confirm. Nothing to pause.",
+        )
+    owner = row.get("chat_id")
+    if owner and int(owner) != int(chat_id):
+        safe_send_message(owner, f"⏸ Audio request #{job_id} was paused by an admin and will resume shortly.")
+    return safe_send_message(chat_id, f"⏸ TTS job #{job_id} released back to the queue.")
+
+
+def _tts_admin_start(chat_id, job_id):
+    """Like /start|/download <id>: make sure a job is pending so the worker can claim it."""
+    if job_id is None:
+        return safe_send_message(
+            chat_id,
+            "Usage: /tts start <id>\n"
+            "Puts a held/stuck job back to pending so the worker picks it up.",
+        )
+    job = _tts_get_job(job_id)
+    if not job:
+        return safe_send_message(chat_id, f"No job #{job_id}.")
+    status = job.get("status")
+    if status == "running":
+        return safe_send_message(chat_id, f"Job #{job_id} is already running.")
+    if status == "done":
+        return safe_send_message(chat_id, f"Job #{job_id} is already done.")
+    if status == "confirm":
+        return safe_send_message(
+            chat_id,
+            f"Job #{job_id} is waiting on the voice sample (confirm). "
+            "Use /tts continue <id> to skip the sample and queue it, or cancel it.",
+        )
+    conn = get_db_connection()
+    if not conn:
+        return safe_send_message(chat_id, "❌ Database error.")
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "UPDATE tts_jobs SET status='pending', server_id=NULL, run_id=NULL, "
+                "error=NULL, updated_at=NOW() "
+                "WHERE id=%s AND status IN ('pending','failed','cancelled') "
+                "RETURNING id;",
+                (job_id,),
+            )
+            row = cur.fetchone()
+        conn.commit()
+    except Exception as error:
+        conn.rollback()
+        print(f"[TTS] start: {error}")
+        return safe_send_message(chat_id, "❌ Database error.")
+    finally:
+        conn.close()
+    if not row:
+        return safe_send_message(chat_id, f"Could not queue job #{job_id} (status={status}).")
+    return safe_send_message(chat_id, f"▶️ TTS job #{job_id} is pending — worker will pick it up.")
+
+
+def _tts_admin_continue(chat_id, job_id):
+    """Like /continue <id>: re-queue failed/cancelled, or skip confirm into pending."""
+    if job_id is None:
+        return safe_send_message(
+            chat_id,
+            "Usage: /tts continue <id>\n"
+            "Re-queues a failed or cancelled job, or skips the voice-sample confirm.",
+        )
+    job = _tts_get_job(job_id)
+    if not job:
+        return safe_send_message(chat_id, f"No job #{job_id}.")
+    status = job.get("status")
+    if status == "running":
+        return safe_send_message(chat_id, f"Job #{job_id} is already running.")
+    if status == "done":
+        return safe_send_message(chat_id, f"Job #{job_id} is already done.")
+    if status == "pending":
+        return safe_send_message(chat_id, f"Job #{job_id} is already pending.")
+    conn = get_db_connection()
+    if not conn:
+        return safe_send_message(chat_id, "❌ Database error.")
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "UPDATE tts_jobs SET status='pending', server_id=NULL, run_id=NULL, "
+                "attempts=0, error=NULL, updated_at=NOW() "
+                "WHERE id=%s AND status IN ('failed','cancelled','confirm') "
+                "RETURNING id, chat_id;",
+                (job_id,),
+            )
+            row = cur.fetchone()
+        conn.commit()
+    except Exception as error:
+        conn.rollback()
+        print(f"[TTS] continue: {error}")
+        return safe_send_message(chat_id, "❌ Database error.")
+    finally:
+        conn.close()
+    if not row:
+        return safe_send_message(chat_id, f"Could not continue job #{job_id} (status={status}).")
+    owner = row.get("chat_id")
+    if owner and int(owner) != int(chat_id):
+        safe_send_message(owner, f"▶️ Audio request #{job_id} was re-queued by an admin.")
+    return safe_send_message(chat_id, f"▶️ TTS job #{job_id} re-queued (was {status}).")
 
 
 if TTS_ENABLED and SERVER_ID == "s4":
@@ -13216,8 +13518,9 @@ def _tts_run_job(job):
             try:
                 _tts_send_audio(chat_id, out, title, book, caption)
             except tts_core.TTSError as error:
-                _tts_update(job_id, status="failed", attempts=99, error=str(error)[:300])
-                safe_send_message(chat_id, f"❌ {error}")
+                safe = _tts_redact(error)
+                _tts_update(job_id, status="failed", attempts=99, error=safe[:300])
+                safe_send_message(chat_id, f"❌ {safe}")
                 return
             try:
                 os.remove(out)
@@ -13238,18 +13541,18 @@ def _tts_run_job(job):
     except Exception as error:
         if _tts_job_status(job_id) != "running" or "Stopped" in str(error):
             return
-        print(f"[TTS] job {job_id} failed: {error}")
-        text = str(error)
-        if "only accepts" in text or "2000 MB" in text:
-            _tts_update(job_id, status="failed", attempts=99, error=text[:300])
-            safe_send_message(chat_id, f"❌ {text}")
+        safe = _tts_redact(error)
+        print(f"[TTS] job {job_id} failed: {safe}")
+        if "only accepts" in safe or "2000 MB" in safe:
+            _tts_update(job_id, status="failed", attempts=99, error=safe[:300])
+            safe_send_message(chat_id, f"❌ {safe}")
             return
         attempts = int(job.get("attempts") or 0) + 1
         if attempts >= 2:
-            _tts_update(job_id, status="failed", attempts=attempts, error=text[:300])
+            _tts_update(job_id, status="failed", attempts=attempts, error=safe[:300])
             safe_send_message(chat_id, "❌ The audio request failed. Please try again later.")
         else:
-            _tts_update(job_id, status="pending", attempts=attempts, server_id=None, run_id=None, error=text[:300])
+            _tts_update(job_id, status="pending", attempts=attempts, server_id=None, run_id=None, error=safe[:300])
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -13343,14 +13646,33 @@ if SERVER_ID == "s4":
                     time.sleep(3)
         except Exception as _e:
             print(f"[LOCAL BOT API] startup mode check: {_e}")
+    # Drop every update that arrived while the bot was down so we do not
+    # answer old /tts (or any) commands after a restart.
+    try:
+        bot.delete_webhook(drop_pending_updates=True)
+    except Exception as _e:
+        print(f"[POLLING] delete_webhook: {_e}")
+    try:
+        # Drain the queue explicitly (works with local and cloud API).
+        updates = bot.get_updates(offset=-1, timeout=1)
+        if updates:
+            last = updates[-1].update_id
+            bot.get_updates(offset=last + 1, timeout=1)
+            print(f"[POLLING] dropped pending updates up to {last}")
+        else:
+            print("[POLLING] no pending updates")
+    except Exception as _e:
+        print(f"[POLLING] drain pending: {_e}")
+    # TTS-only test bots always skip pending, including after a poll reconnect.
     _skip = True
     while True:
         try:
-            bot.infinity_polling(skip_pending=_skip)  # drop messages sent while the bot was down
+            bot.infinity_polling(skip_pending=_skip)
         except Exception as _e:
             print(f"[POLLING] stopped: {_e}. Retrying in 10s")
             time.sleep(10)
-        _skip = False
+        # After a disconnect, keep skipping for TTS test bots; live bots process new only.
+        _skip = bool(TTS_ONLY)
 
 else:
     print(f"[MODE] {SERVER_ID} – worker only (no polling)")
