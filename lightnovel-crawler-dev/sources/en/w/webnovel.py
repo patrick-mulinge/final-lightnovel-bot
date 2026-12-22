@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 
+import json
 import logging
 import re
 from typing import Any, Dict, Iterable, List, Tuple
@@ -77,7 +78,11 @@ class WebnovelCrawler(Crawler):
 
     def read_novel(self, novel: Novel) -> None:
         book_id = self._book_id_from_url(novel.url)
-        book = self._api("book/getBookDetail", bookId=book_id).get("bookInfo") or {}
+        # The novel page already carries the book details. Reading them there avoids the
+        # getBookDetail API call, which Cloudflare challenges harder than the page itself.
+        book = self._book_from_page(novel.url)
+        if not book.get("bookName"):
+            book = self._api("book/getBookDetail", bookId=book_id).get("bookInfo") or {}
 
         novel.title = book.get("bookName") or ""
         if not novel.title:
@@ -88,6 +93,10 @@ class WebnovelCrawler(Crawler):
             for line in (book.get("description") or "").splitlines()
             if line.strip()
         )
+        tags = [book.get("categoryName") or ""] + [
+            (item.get("enTagName") or item.get("tagName") or "") for item in book.get("tagInfos") or []
+        ]
+        novel.tags = list(dict.fromkeys(t.strip() for t in tags if t and t.strip()))
         novel.cover_url = (
             f"https://book-pic.webnovel.com/bookcover/{book_id}"
             f"?coverUpdateTime={book.get('coverUpdateTime', 0)}&imageMogr2/thumbnail/600x"
@@ -110,6 +119,16 @@ class WebnovelCrawler(Crawler):
             )
             for number, (chapter_id, title) in enumerate(chapters, 1)
         ]
+
+    def _book_from_page(self, url: str) -> dict:
+        try:
+            soup = self.scraper.get_soup(url)
+            tag = soup.select_one("script#__NEXT_DATA__")
+            data = json.loads(tag.string or tag.decode_contents())
+            return data["props"]["initialProps"]["pageProps"]["initData"]["bookInfo"] or {}
+        except Exception as error:
+            logger.info("Webnovel page details not available (%s), using the API", error)
+            return {}
 
     def _free_chapters(self, book_id: str, first_id: str) -> List[Tuple[str, str]]:
         """Follow "next chapter" from the start until the first locked chapter.
