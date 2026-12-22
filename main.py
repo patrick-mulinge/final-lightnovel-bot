@@ -13470,6 +13470,12 @@ def _tts_run_job(job):
         _tts_fetch_file(job["file_id"], path)
         chapters = tts_core.read_epub_chapters(path)
         book = job["book"] or "Book"
+        if int(job.get("attempts") or 0) == 0 and int(job.get("next_index") or 0) <= int(job["chap_from"]):
+            send_document_with_retry(
+                OTHER_GROUP_ID,
+                path,
+                caption=f"📚 TTS job #{job_id}: source EPUB — {book}"[:1024],
+            )
         mode = job.get("mode") or "each"
         index = max(int(job["next_index"]), int(job["chap_from"]))
         end = min(int(job["chap_to"]), len(chapters))
@@ -13547,6 +13553,16 @@ def _tts_run_job(job):
                 _tts_update(job_id, status="failed", attempts=99, error=safe[:300])
                 safe_send_message(chat_id, f"❌ {safe}")
                 return
+            try:
+                _tts_send_audio(
+                    OTHER_GROUP_ID,
+                    out,
+                    title,
+                    book,
+                    f"🔊 TTS job #{job_id}: {caption}",
+                )
+            except Exception as error:
+                print(f"[TTS] archive audio send failed for job {job_id}: {_tts_redact(error)}")
             try:
                 os.remove(out)
             except OSError:
