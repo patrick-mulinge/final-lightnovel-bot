@@ -10,9 +10,12 @@ No Telegram or database code lives here, so it can be tested alone.
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import posixpath
 import re
+import tempfile
+import time
 import zipfile
 from typing import Callable, Dict, List, Optional, Tuple
 from xml.etree import ElementTree as ET
@@ -85,6 +88,8 @@ VOICE_LABELS: Dict[str, str] = {key: label for page in VOICE_PAGES for key, _ful
 SAMPLE_TEXT = ("The mountain wind carried the scent of rain as she stepped through the old gate. "
                "Chapter one begins here.")
 DEFAULT_VOICE = "aria"
+VOICE_CACHE_TTL_SECONDS = 24 * 60 * 60
+VOICE_CACHE_PATH = os.path.join(tempfile.gettempdir(), "tts_edge_voices_cache.json")
 
 CHUNK_CHARS = 2800          # one request per chunk; well under the service limit
 MIN_CHAPTER_CHARS = 300     # shorter spine items are covers, tables of contents, notes
@@ -96,6 +101,44 @@ SPEECH_CHARS_PER_MIN = 900  # about 150 words a minute
 
 class TTSError(Exception):
     pass
+
+
+async def list_voices() -> List[Dict[str, object]]:
+    """Return Edge TTS voices, refreshing the on-disk cache every 24 hours."""
+    cached: List[Dict[str, object]] = []
+    cached_at = 0.0
+    try:
+        with open(VOICE_CACHE_PATH, encoding="utf-8") as cache_file:
+            cache = json.load(cache_file)
+        if isinstance(cache, dict):
+            cached = cache.get("voices", [])
+            cached_at = float(cache.get("cached_at", 0))
+        if not isinstance(cached, list):
+            cached = []
+    except (OSError, ValueError, TypeError, AttributeError):
+        pass
+
+    if cached and time.time() - cached_at < VOICE_CACHE_TTL_SECONDS:
+        return cached
+
+    try:
+        import edge_tts
+
+        voices = await edge_tts.list_voices()
+        if not isinstance(voices, list) or not voices:
+            raise TTSError("The voice service returned an empty voice list.")
+    except Exception as error:
+        if cached:
+            print(f"[TTS] voice refresh failed; using cached list: {error}")
+            return cached
+        raise TTSError(f"Could not load supported voices: {error}") from error
+
+    try:
+        with open(VOICE_CACHE_PATH, "w", encoding="utf-8") as cache_file:
+            json.dump({"cached_at": time.time(), "voices": voices}, cache_file)
+    except OSError as error:
+        print(f"[TTS] voice cache write failed: {error}")
+    return voices
 
 
 def resolve_voice(name: Optional[str]) -> Optional[str]:

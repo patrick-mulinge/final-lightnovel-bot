@@ -12353,6 +12353,149 @@ def _tts_voice_label(full_name):
     return full_name
 
 
+_TTS_LANGUAGE_NAMES = {
+    "ar": "Arabic", "bn": "Bengali", "de": "German", "en": "English",
+    "es": "Spanish", "fa": "Persian", "fr": "French", "hi": "Hindi",
+    "id": "Indonesian", "it": "Italian", "ja": "Japanese", "ko": "Korean",
+    "mr": "Marathi", "ms": "Malay", "nl": "Dutch", "pl": "Polish",
+    "pt": "Portuguese", "ru": "Russian", "ta": "Tamil", "te": "Telugu",
+    "th": "Thai", "tr": "Turkish", "uk": "Ukrainian", "ur": "Urdu",
+    "vi": "Vietnamese", "zh": "Chinese",
+}
+_TTS_POPULAR_LANGUAGES = (
+    "en", "zh", "es", "hi", "ar", "fr", "pt", "ru", "ja", "de", "ko",
+    "bn", "ur", "id", "tr", "vi", "it", "ta", "fa", "th",
+)
+
+
+def _tts_language_label(code, voices):
+    if code in _TTS_LANGUAGE_NAMES:
+        return _TTS_LANGUAGE_NAMES[code]
+    for voice in voices:
+        if str(voice.get("Locale") or "").split("-", 1)[0].lower() != code:
+            continue
+        friendly = str(voice.get("FriendlyName") or "")
+        match = re.search(r"\s-\s(.+?)\s+\([^()]+\)$", friendly)
+        if match:
+            return match.group(1)
+    return code.upper()
+
+
+def _tts_voice_catalog():
+    return asyncio.run(tts_core.list_voices())
+
+
+def _tts_language_groups(voices):
+    groups = {}
+    for voice in voices:
+        locale_code = str(voice.get("Locale") or "")
+        language = locale_code.split("-", 1)[0].lower()
+        name = str(voice.get("ShortName") or "")
+        if language and name:
+            groups.setdefault(language, []).append(voice)
+    ordered = [code for code in _TTS_POPULAR_LANGUAGES if code in groups]
+    ordered.extend(sorted(
+        set(groups) - set(ordered),
+        key=lambda code: _tts_language_label(code, groups[code]).casefold(),
+    ))
+    return groups, ordered
+
+
+def _tts_voice_picker(
+    chat_id,
+    user_id,
+    language_page=0,
+    language=None,
+    voice_page=0,
+    edit_message=None,
+):
+    try:
+        voices = _tts_voice_catalog()
+    except Exception as error:
+        print(f"[TTS] voice list unavailable: {error}")
+        return safe_send_message(chat_id, "❌ I couldn't load the voice list right now. Please try again.")
+
+    groups, languages = _tts_language_groups(voices)
+    markup = telebot.types.InlineKeyboardMarkup()
+    if language is None:
+        page_size = 8
+        pages = max(1, (len(languages) + page_size - 1) // page_size)
+        language_page = max(0, min(int(language_page), pages - 1))
+        page_languages = languages[language_page * page_size:(language_page + 1) * page_size]
+        for offset in range(0, len(page_languages), 2):
+            row = []
+            for code in page_languages[offset:offset + 2]:
+                label = _tts_language_label(code, groups[code])
+                row.append(telebot.types.InlineKeyboardButton(
+                    label[:60], callback_data=f"ttsl:{code}:{language_page}",
+                ))
+            markup.row(*row)
+        nav = []
+        if language_page:
+            nav.append(telebot.types.InlineKeyboardButton(
+                "⬅️ Previous", callback_data=f"ttslp:{language_page - 1}",
+            ))
+        if language_page + 1 < pages:
+            nav.append(telebot.types.InlineKeyboardButton(
+                "Next ➡️", callback_data=f"ttslp:{language_page + 1}",
+            ))
+        if nav:
+            markup.row(*nav)
+        text = f"🎙 Choose a language (page {language_page + 1}/{pages})."
+    else:
+        language = language.lower()
+        entries = sorted(
+            groups.get(language, []),
+            key=lambda voice: (
+                str(voice.get("Locale") or ""),
+                str(voice.get("FriendlyName") or voice.get("ShortName") or ""),
+            ),
+        )
+        page_size = 8
+        pages = max(1, (len(entries) + page_size - 1) // page_size)
+        voice_page = max(0, min(int(voice_page), pages - 1))
+        for offset in range(voice_page * page_size, min((voice_page + 1) * page_size, len(entries)), 2):
+            row = []
+            for voice in entries[offset:offset + 2]:
+                name = str(voice.get("ShortName") or "")
+                friendly = str(voice.get("FriendlyName") or name)
+                locale_code = str(voice.get("Locale") or "")
+                label = f"{friendly} ({locale_code})"
+                row.append(telebot.types.InlineKeyboardButton(
+                    label[:60], callback_data=f"ttsv:{name}:{language}:{voice_page}",
+                ))
+            markup.row(*row)
+        nav = [telebot.types.InlineKeyboardButton(
+            "⬅️ Languages", callback_data=f"ttsb:{language_page}",
+        )]
+        if voice_page:
+            nav.append(telebot.types.InlineKeyboardButton(
+                "⬅️ Previous", callback_data=f"ttsvp:{language}:{voice_page - 1}:{language_page}",
+            ))
+        if voice_page + 1 < pages:
+            nav.append(telebot.types.InlineKeyboardButton(
+                "Next ➡️", callback_data=f"ttsvp:{language}:{voice_page + 1}:{language_page}",
+            ))
+        markup.row(*nav)
+        text = (
+            f"🎙 {_tts_language_label(language, entries)} voices "
+            f"(page {voice_page + 1}/{pages}). Tap a voice to hear a sample."
+        )
+
+    if edit_message is not None:
+        try:
+            bot.edit_message_text(
+                text,
+                chat_id=edit_message.chat.id,
+                message_id=edit_message.message_id,
+                reply_markup=markup,
+            )
+            return
+        except Exception as error:
+            print(f"[TTS] picker edit: {error}")
+    bot.send_message(chat_id, text, reply_markup=markup)
+
+
 def _tts_current_voice_name(user_id):
     job_id = _tts_voice_job.get(user_id)
     if job_id:
@@ -12360,42 +12503,6 @@ def _tts_current_voice_name(user_id):
         if job and job.get("voice") and job.get("status") == "confirm":
             return job["voice"]
     return _tts_saved_voice(user_id) or tts_core.VOICES[tts_core.DEFAULT_VOICE]
-
-
-def _tts_voice_picker(chat_id, user_id, page=0, edit_message=None):
-    pages = tts_core.VOICE_PAGES
-    page = max(0, min(int(page), len(pages) - 1))
-    current = _tts_current_voice_name(user_id)
-    markup = telebot.types.InlineKeyboardMarkup()
-    keys = pages[page]
-    for i in range(0, len(keys), 2):
-        markup.row(*[
-            telebot.types.InlineKeyboardButton(
-                ("✅ " if full == current else "") + label,
-                callback_data=f"ttsv:{key}",
-            )
-            for key, full, label in keys[i:i + 2]
-        ])
-    nav = []
-    if page > 0:
-        nav.append(telebot.types.InlineKeyboardButton("⬅️ Back", callback_data=f"ttsp:{page - 1}"))
-    if page + 1 < len(pages):
-        nav.append(telebot.types.InlineKeyboardButton("Next ➡️", callback_data=f"ttsp:{page + 1}"))
-    if nav:
-        markup.row(*nav)
-    text = (
-        f"🎙 Pick a voice (page {page + 1}/{len(pages)}).\n"
-        "Tap a name to hear a short sample, then tap Use.\n"
-        f"Current: {_tts_voice_label(current)}\n"
-        "A full name such as ja-JP-NanamiNeural also works on /tts."
-    )
-    if edit_message is not None:
-        try:
-            bot.edit_message_text(text, chat_id=edit_message.chat.id, message_id=edit_message.message_id, reply_markup=markup)
-            return
-        except Exception as error:
-            print(f"[TTS] picker edit: {error}")
-    bot.send_message(chat_id, text, reply_markup=markup)
 
 
 def _tts_help(is_admin=False):
@@ -12415,11 +12522,13 @@ def _tts_help(is_admin=False):
         f"A range is ONE audio file, split every {TTS_MAX_PER_FILE} chapters.\n"
         "Add each for one file per chapter: /tts 1-20 each\n"
         "all = the whole book (still split, still capped). No range asks you.\n\n"
+        f"Requests over the {TTS_MAX_CHAPTERS}-chapter per-job limit start with the first "
+        "allowed chapters; send the remaining range as a later request.\n"
         f"Before a combined file you get the first {TTS_PREVIEW_WORDS} words of chapter 2, "
         "with Continue, Change voice and Cancel. Continue queues the job; generation starts "
         "when a worker is free.\n"
         f"Progress on a combined file updates every {TTS_PROGRESS_SECONDS}s.\n\n"
-        "/ttsvoices — hear voices. Next shows more. The choice is remembered.\n"
+        "/ttsvoices — browse all supported voices by language, listen to samples, and save one.\n"
         "/tts 1-10 guy — Guy for this job only.\n"
         "/tts cancel — stop your job. /tts cancel <id> — stop that job (yours"
         + ("; admins: any" if is_admin else "")
@@ -12715,18 +12824,13 @@ def _tts_prepare_and_queue(message, doc, spec):
         if last < first:
             return safe_send_message(chat_id, f"❌ That EPUB has {total} readable chapters, so {first}-{spec.get('last')} is out of range.")
         count = last - first + 1
-        cap = TTS_MAX_CHAPTERS if not is_admin else max(TTS_MAX_CHAPTERS, 5000)
+        cap = max(1, TTS_MAX_CHAPTERS if not is_admin else max(TTS_MAX_CHAPTERS, 5000))
         clipped = False
+        requested_last = last
         if count > cap:
-            if open_end:
-                last = first + cap - 1
-                count = last - first + 1
-                clipped = True
-            else:
-                return safe_send_message(
-                    chat_id,
-                    f"❌ At most {cap} chapters per request. Try /tts {first}-{first + cap - 1}.",
-                )
+            last = first + cap - 1
+            count = last - first + 1
+            clipped = True
         mode = spec.get("mode") or "each"
         if count < 2:
             mode = "each"
@@ -12763,7 +12867,10 @@ def _tts_prepare_and_queue(message, doc, spec):
         if not open_end and spec.get("last") and int(spec["last"]) > total:
             shrunk = f" (the book only has {total}, so it stops there)"
         if clipped:
-            shrunk += f" Capped at {cap} chapters per request."
+            shrunk += (
+                f" This job includes chapters {first}-{last} (the {cap}-chapter per-job limit). "
+                f"Send /tts {last + 1}-{requested_last} later for the remaining chapters."
+            )
         how = (
             f"one file every {TTS_MAX_PER_FILE} chapters ({files} file(s))"
             if mode == "combined" else
@@ -13112,37 +13219,97 @@ if TTS_ENABLED and SERVER_ID == "s4":
     def tts_voice_command(message):
         if not tts_core:
             return
-        _tts_voice_picker(message.chat.id, message.from_user.id, page=0)
+        _tts_voice_picker(message.chat.id, message.from_user.id)
 
-    @bot.callback_query_handler(func=lambda call: (call.data or "").startswith("ttsp:"))
-    def tts_voice_page(call):
+    @bot.callback_query_handler(func=lambda call: (call.data or "").startswith("ttslp:"))
+    def tts_language_page(call):
         try:
             page = int(call.data.split(":", 1)[1])
         except ValueError:
             return bot.answer_callback_query(call.id)
         bot.answer_callback_query(call.id)
-        _tts_voice_picker(call.message.chat.id, call.from_user.id, page=page, edit_message=call.message)
+        _tts_voice_picker(
+            call.message.chat.id, call.from_user.id,
+            language_page=page, edit_message=call.message,
+        )
+
+    @bot.callback_query_handler(func=lambda call: (call.data or "").startswith("ttsl:"))
+    def tts_language_select(call):
+        try:
+            _, language, language_page = call.data.split(":", 2)
+            language_page = int(language_page)
+        except ValueError:
+            return bot.answer_callback_query(call.id)
+        bot.answer_callback_query(call.id)
+        _tts_voice_picker(
+            call.message.chat.id, call.from_user.id,
+            language_page=language_page, language=language, edit_message=call.message,
+        )
+
+    @bot.callback_query_handler(func=lambda call: (call.data or "").startswith("ttsvp:"))
+    def tts_voice_page(call):
+        try:
+            _, language, page, language_page = call.data.split(":", 3)
+            page, language_page = int(page), int(language_page)
+        except ValueError:
+            return bot.answer_callback_query(call.id)
+        bot.answer_callback_query(call.id)
+        _tts_voice_picker(
+            call.message.chat.id, call.from_user.id,
+            language_page=language_page, language=language,
+            voice_page=page, edit_message=call.message,
+        )
+
+    @bot.callback_query_handler(func=lambda call: (call.data or "").startswith("ttsb:"))
+    def tts_voice_back(call):
+        try:
+            language_page = int(call.data.split(":", 1)[1])
+        except ValueError:
+            return bot.answer_callback_query(call.id)
+        bot.answer_callback_query(call.id)
+        _tts_voice_picker(
+            call.message.chat.id, call.from_user.id,
+            language_page=language_page, edit_message=call.message,
+        )
 
     @bot.callback_query_handler(func=lambda call: (call.data or "").startswith("ttsv:"))
     def tts_voice_sample(call):
-        key = call.data.split(":", 1)[1]
-        if key not in tts_core.VOICES:
-            return bot.answer_callback_query(call.id)
+        try:
+            _, name, language, page = call.data.split(":", 3)
+            page = int(page)
+            if name in tts_core.VOICES:
+                name = tts_core.VOICES[name]
+            voice = next(
+                item for item in _tts_voice_catalog()
+                if item.get("ShortName") == name
+            )
+        except Exception as error:
+            print(f"[TTS] selected voice unavailable: {error}")
+            return bot.answer_callback_query(
+                call.id, "That voice is no longer available. Reopen /ttsvoices.", show_alert=True,
+            )
         bot.answer_callback_query(call.id, "Making a sample…")
         chat_id = call.message.chat.id
+        friendly = str(voice.get("FriendlyName") or name)
 
         def _sample():
             path = os.path.join(tempfile.gettempdir(), f"tts_sample_{uuid.uuid4().hex[:8]}.mp3")
             try:
                 asyncio.run(tts_core.synth_chapter(
-                    "", tts_core.SAMPLE_TEXT, tts_core.VOICES[key], path,
+                    "", tts_core.SAMPLE_TEXT, name, path,
                     on_retry=_tts_notify_admins_retry,
                 ))
                 markup = telebot.types.InlineKeyboardMarkup()
-                markup.row(telebot.types.InlineKeyboardButton(
-                    f"✅ Use {tts_core.VOICE_LABELS[key].split(' · ')[0]}", callback_data=f"ttsu:{key}"))
+                markup.row(
+                    telebot.types.InlineKeyboardButton(
+                        f"✅ Use {friendly}"[:60], callback_data=f"ttsu:{name}",
+                    ),
+                    telebot.types.InlineKeyboardButton(
+                        "⬅️ Back to voices", callback_data=f"ttsbv:{language}:{page}",
+                    ),
+                )
                 with open(path, "rb") as fh:
-                    bot.send_audio(chat_id, fh, title=tts_core.VOICE_LABELS[key], performer="Voice sample",
+                    bot.send_audio(chat_id, fh, title=friendly[:100], performer="Voice sample",
                                    reply_markup=markup, timeout=120)
             except Exception as error:
                 print(f"[TTS] sample failed: {error}")
@@ -13155,24 +13322,49 @@ if TTS_ENABLED and SERVER_ID == "s4":
 
         threading.Thread(target=_sample, daemon=True).start()
 
+    @bot.callback_query_handler(func=lambda call: (call.data or "").startswith("ttsbv:"))
+    def tts_voice_sample_back(call):
+        try:
+            _, language, page = call.data.split(":", 2)
+            page = int(page)
+        except ValueError:
+            return bot.answer_callback_query(call.id)
+        bot.answer_callback_query(call.id)
+        _tts_voice_picker(
+            call.message.chat.id, call.from_user.id,
+            language=language, voice_page=page,
+        )
+
     @bot.callback_query_handler(func=lambda call: (call.data or "").startswith("ttsu:"))
     def tts_voice_use(call):
-        key = call.data.split(":", 1)[1]
-        if key not in tts_core.VOICES:
-            return bot.answer_callback_query(call.id)
-        voice = tts_core.VOICES[key]
-        ok = _tts_save_voice(call.from_user.id, voice)
+        name = call.data.split(":", 1)[1]
+        if name in tts_core.VOICES:
+            name = tts_core.VOICES[name]
+        try:
+            voice = next(
+                item for item in _tts_voice_catalog()
+                if item.get("ShortName") == name
+            )
+        except Exception as error:
+            print(f"[TTS] chosen voice unavailable: {error}")
+            return bot.answer_callback_query(
+                call.id, "That voice is no longer available. Reopen /ttsvoices.", show_alert=True,
+            )
+        ok = _tts_save_voice(call.from_user.id, name)
         job_id = _tts_voice_job.pop(call.from_user.id, None)
         if job_id and ok:
             updated = _tts_force_where(
-                job_id, call.from_user.id, {"voice": voice}, ("confirm",),
+                job_id, call.from_user.id, {"voice": name}, ("confirm",),
             )
             bot.answer_callback_query(call.id, "Voice saved. Sending a new sample of the book…")
             if updated:
                 threading.Thread(target=_tts_resend_preview, args=(job_id,), daemon=True).start()
             return
         bot.answer_callback_query(
-            call.id, f"Voice set: {tts_core.VOICE_LABELS[key]}" if ok else "Couldn't save, try again", show_alert=False)
+            call.id,
+            f"Voice set: {voice.get('FriendlyName') or name}" if ok else "Couldn't save, try again",
+            show_alert=False,
+        )
 
     @bot.callback_query_handler(func=lambda call: (call.data or "").startswith("ttsgo:"))
     def tts_continue(call):
@@ -13206,7 +13398,7 @@ if TTS_ENABLED and SERVER_ID == "s4":
             return bot.answer_callback_query(call.id, "That request already moved on.")
         _tts_voice_job[call.from_user.id] = job_id
         bot.answer_callback_query(call.id)
-        _tts_voice_picker(call.message.chat.id, call.from_user.id, page=0)
+        _tts_voice_picker(call.message.chat.id, call.from_user.id)
 
     @bot.callback_query_handler(func=lambda call: (call.data or "").startswith("ttsn:"))
     def tts_cancel_button(call):
