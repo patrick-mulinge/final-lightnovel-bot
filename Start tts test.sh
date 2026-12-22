@@ -133,9 +133,18 @@ fi
 
 # ---- start ----
 export TEST_BOT=1 TTS_ONLY=1 SERVER_ID=s4 DB_TABLE_PREFIX
-export LOCAL_BOT_API_URL=""            # the live bot's local API server must never be used
+# LOCAL_BOT_API_URL comes from tts-test.env. Do not clear it.
+# It must be a different bot token from the live bot: logOut is per token,
+# but two programs must never poll the live token.
 export LNCRAWL_S4=""                   # not the browser deployment
 export PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 MALLOC_ARENA_MAX=2
+info "Limits: active=${TTS_MAX_ACTIVE:-1} per_file=${TTS_MAX_PER_FILE:-50} per_request=${TTS_MAX_CHAPTERS:-200} daily_chapters=${TTS_DAILY_CHAPTERS:-40} daily_tasks=${TTS_DAILY_TASKS:-0} epub_mb=${TTS_MAX_FILE_MB:-20}"
+if [[ -n "${LOCAL_BOT_API_URL:-}" ]]; then
+  info "Local Bot API: ${LOCAL_BOT_API_URL} (audio send up to 2000 MB)."
+  info "EPUB download: the file must be visible on this machine (same host, LOCAL_API_FILE_ROOT, or LOCAL_FILE_BASE_URL)."
+else
+  info "No LOCAL_BOT_API_URL. Cloud limits: EPUB download 20 MB, audio send 50 MB."
+fi
 cd "$SRC_DIR"
 : > "$LOG_FILE"
 nohup "$VENV/bin/python" main.py >> "$LOG_FILE" 2>&1 &
