@@ -1161,6 +1161,15 @@ def is_v3_broken_source(url: str) -> bool:
 notified_dead_servers = set()
 
 
+def fix_site_url(url):
+    """Webnovel's phone site (m.webnovel.com) blocks the API; use the desktop link (webnovel.com)."""
+    try:
+        text = (url or "").strip()
+        return re.sub(r"^(https?://)(?:m|www)\.webnovel\.com(?=[/?#]|$)", r"\1webnovel.com", text, flags=re.I)
+    except Exception:
+        return url
+
+
 def normalize_site_domain(value: str):
     """Return a normalized hostname suitable for site-rule commands."""
     value = (value or "").strip().lower()
@@ -2859,6 +2868,7 @@ def prompt_manual_range(message, chat_id, user_id, url, version, requester=None)
     ask_v4_range(chat_id, user_id)
 
 def request_preview(url, version, user_id, chat_id, username=None, first_name=None, last_name=None):
+    url = fix_site_url(url)
     version = force_v4(version)
     conn = get_db_connection()
     if not conn:
@@ -8378,6 +8388,7 @@ if SERVER_ID == "s4":
         output_format="epub",
         default_format_note=False,
     ):
+        url = fix_site_url(url)
         conn = get_db_connection()
         if not conn:
             send_temp_message(chat_id, "❌ Database error.", user_id)
