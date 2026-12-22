@@ -88,7 +88,7 @@ DEFAULT_VOICE = "aria"
 
 CHUNK_CHARS = 2800          # one request per chunk; well under the service limit
 MIN_CHAPTER_CHARS = 300     # shorter spine items are covers, tables of contents, notes
-PARALLEL_CHUNKS = 2         # chunks of ONE chapter fetched together. Kept low: Microsoft throttles one IP.
+PARALLEL_CHUNKS = 6         # chunks of ONE chapter fetched together. Kept low: Microsoft throttles one IP.
 CHUNK_RETRIES = 3
 
 SPEECH_CHARS_PER_MIN = 900  # about 150 words a minute
