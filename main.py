@@ -13,6 +13,8 @@ import html
 import json
 import urllib.parse
 import requests
+import asyncio
+import tempfile
 
 import telebot.apihelper as apihelper
 apihelper.READ_TIMEOUT = 600
@@ -34,7 +36,9 @@ apihelper.CONNECT_TIMEOUT = 60
 #   - When local is back: logOut that leftover local session (only if the earlier
 #     logOut failed), logOut the cloud API, then use local immediately.
 #   - After a cloud logOut, do not use the cloud API again for 15 minutes.
-LOCAL_BOT_API_URL = os.environ.get("LOCAL_BOT_API_URL", "http://141.148.131.213:8081").rstrip("/")
+# A test bot has its own token and must never talk to the live bot's local API server.
+_test_bot_env = os.environ.get("TEST_BOT", "").strip().lower() in ("1", "true", "yes", "on")
+LOCAL_BOT_API_URL = os.environ.get("LOCAL_BOT_API_URL", "" if _test_bot_env else "http://141.148.131.213:8081").rstrip("/")
 OFFICIAL_API_URL = "https://api.telegram.org/bot{0}/{1}"
 LOCAL_API_FALLBACK_AFTER_MINUTES = int(os.environ.get("LOCAL_API_FALLBACK_AFTER_MINUTES", "20"))
 LOCAL_API_MAX_SILENCE_MINUTES = int(os.environ.get("LOCAL_API_MAX_SILENCE_MINUTES", "30"))
@@ -402,7 +406,12 @@ def force_v4(version=None):
 # A server whose installed lncrawl is v3 cannot run v4, so while v3 is
 # disabled it must not claim scans or tasks at all (it still polls Telegram
 # if it is s4).
-WORKER_ENABLED = not (V3_DISABLED and ALLOWED_CRAWLER == "v3")
+# TTS_ONLY=1 (test bots only): no crawling at all, just Telegram and /tts. Lets the bot
+# run on a tiny server with no browser and no lightnovel-crawler installed.
+TTS_ONLY = os.environ.get("TTS_ONLY", "").strip().lower() in ("1", "true", "yes", "on")
+if TTS_ONLY and not TEST_BOT:
+    raise SystemExit("TTS_ONLY=1 is only allowed together with TEST_BOT=1. Refusing to start.")
+WORKER_ENABLED = not (V3_DISABLED and ALLOWED_CRAWLER == "v3") and not TTS_ONLY
 
 # ---------------------- DATABASE ----------------------
 # --- Shared TASK queue Postgres (Northflank) ---
@@ -417,7 +426,7 @@ _prefix_announced = False
 
 # Every table this bot owns. In test mode each is renamed on the fly.
 _DB_TABLES = (
-    "bot_settings", "cf_protected_sites", "pending_uploads", "preview_requests", "search_requests",
+    "bot_settings", "tts_jobs", "tts_prefs", "cf_protected_sites", "pending_uploads", "preview_requests", "search_requests",
     "search_source_health", "search_test_reports", "servers", "site_rules",
     "source_directory", "tasks", "user_controls", "user_retry_slots",
     "user_settings", "user_settings_log", "wtrlab_config", "wtrlab_premium", "wtrlab_tasks",
@@ -5655,6 +5664,7 @@ if SERVER_ID == "s4":
             "Use /progress for a snapshot of your running downloads.\n"
             "Use /queue to view pending and running downloads.\n"
             "Use /tasks to check bot downloads for the past 24 hours.\n"
+            "Use /tts on an EPUB to get it as audio chapters.\n"
             "Use /sources to see supported websites.\n"
             "Use /webtoepub for tutorials to download from unsupported websites or websites that are failing.\n\n"
             "📢 Please join our main groups here @novelFinder and view our mini novel repository here @patiorjunrick1\n\n"
@@ -12028,6 +12038,479 @@ if LOCAL_BOT_API_URL:
             name="local-bot-api-follower",
         ).start()
         print(f"[LOCAL BOT API] {SERVER_ID} following shared API mode")
+
+# ---------------------- TEXT TO SPEECH (/tts) ----------------------
+# A user replies /tts to an EPUB (or sends an EPUB with the caption /tts). The polling
+# process reads it, shows how long it will be, and queues a job. Docker workers (never the
+# headed VPSes) pick the job up, turn chapters into MP3 files with Microsoft's online voices
+# and send them one by one. The work happens on Microsoft's servers, so a job needs almost
+# no CPU or memory here: one network connection, no ffmpeg.
+TTS_ENABLED = (os.environ.get("TTS_ENABLED", "1").strip().lower() not in ("0", "false", "no", "off"))
+TTS_MAX_CHAPTERS = int(os.environ.get("TTS_MAX_CHAPTERS", "15") or 15)          # per job, normal users
+TTS_DAILY_CHAPTERS = int(os.environ.get("TTS_DAILY_CHAPTERS", "40") or 40)      # per 24h, normal users
+TTS_MAX_FILE_MB = int(os.environ.get("TTS_MAX_FILE_MB", "20") or 20)            # Bot API download limit
+TTS_STALE_MINUTES = 20
+try:
+    import tts_core
+except Exception as _tts_err:  # edge-tts / bs4 missing: the rest of the bot keeps working
+    tts_core = None
+    TTS_ENABLED = False
+    print(f"[TTS] disabled: {_tts_err}")
+
+TTS_WORKER = TTS_ENABLED and not S4_VENV and not RETRY_ONLY
+
+
+def _tts_ensure_table():
+    conn = get_db_connection()
+    if not conn:
+        return
+    try:
+        with conn.cursor() as cur:
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS tts_jobs (
+                    id SERIAL PRIMARY KEY,
+                    user_id BIGINT NOT NULL,
+                    chat_id BIGINT NOT NULL,
+                    file_id TEXT NOT NULL,
+                    book TEXT,
+                    voice TEXT NOT NULL,
+                    chap_from INT NOT NULL,
+                    chap_to INT NOT NULL,
+                    next_index INT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    attempts INT NOT NULL DEFAULT 0,
+                    error TEXT,
+                    server_id TEXT,
+                    run_id TEXT,
+                    created_at TIMESTAMP DEFAULT NOW(),
+                    updated_at TIMESTAMP DEFAULT NOW()
+                );
+            """)
+            cur.execute("CREATE TABLE IF NOT EXISTS tts_prefs (user_id BIGINT PRIMARY KEY, voice TEXT NOT NULL, updated_at TIMESTAMP DEFAULT NOW());")
+        conn.commit()
+    except Exception as error:
+        conn.rollback()
+        print(f"[TTS] table setup failed: {error}")
+    finally:
+        conn.close()
+
+
+if TTS_ENABLED:
+    _tts_ensure_table()
+
+
+def _tts_fetch_file(file_id, dest):
+    info = bot.get_file(file_id)
+    path = info.file_path
+    if os.path.isabs(path) and os.path.exists(path):
+        shutil.copyfile(path, dest)
+        return
+    data = bot.download_file(path)
+    with open(dest, "wb") as fh:
+        fh.write(data)
+
+
+def _tts_duration(minutes):
+    minutes = int(minutes)
+    return f"{minutes // 60}h {minutes % 60}m" if minutes >= 60 else f"{minutes} min"
+
+
+def _tts_parse_args(args):
+    """'/tts 1-10 guy' -> (first, last or None, voice or None, error)."""
+    first, last, voice = 1, None, None
+    for word in args:
+        m = re.fullmatch(r"(\d+)(?:\s*[-–]\s*(\d+))?", word)
+        if m:
+            first = int(m.group(1))
+            last = int(m.group(2)) if m.group(2) else first
+            continue
+        if tts_core.resolve_voice(word):
+            voice = word
+            continue
+        return None, None, None, f"I don't know “{word}”. Use a range like 1-10 and a voice: {', '.join(tts_core.VOICES)}."
+    return first, last, voice, None
+
+
+def _tts_saved_voice(user_id):
+    conn = get_db_connection()
+    if not conn:
+        return None
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT voice FROM tts_prefs WHERE user_id = %s;", (user_id,))
+            row = cur.fetchone()
+        conn.commit()
+        return row["voice"] if row else None
+    except Exception:
+        return None
+    finally:
+        conn.close()
+
+
+def _tts_save_voice(user_id, voice):
+    conn = get_db_connection()
+    if not conn:
+        return False
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO tts_prefs (user_id, voice) VALUES (%s, %s) "
+                "ON CONFLICT (user_id) DO UPDATE SET voice = EXCLUDED.voice, updated_at = NOW();",
+                (user_id, voice),
+            )
+        conn.commit()
+        return True
+    except Exception as error:
+        conn.rollback()
+        print(f"[TTS] save voice: {error}")
+        return False
+    finally:
+        conn.close()
+
+
+def _tts_voice_picker(chat_id, user_id):
+    current = _tts_saved_voice(user_id) or tts_core.VOICES[tts_core.DEFAULT_VOICE]
+    markup = telebot.types.InlineKeyboardMarkup()
+    keys = list(tts_core.VOICES)
+    for i in range(0, len(keys), 2):
+        markup.row(*[
+            telebot.types.InlineKeyboardButton(
+                ("✅ " if tts_core.VOICES[k] == current else "") + tts_core.VOICE_LABELS[k],
+                callback_data=f"ttsv:{k}")
+            for k in keys[i:i + 2]
+        ])
+    bot.send_message(
+        chat_id,
+        "🎙 Pick a voice. Tap a name to hear a short sample, then choose “Use this voice”.\n"
+        "It is remembered for your next /tts requests.",
+        reply_markup=markup,
+    )
+
+
+def _tts_help():
+    return (
+        "🔊 Turn an EPUB into audio.\n\n"
+        "Reply /tts to an EPUB file, or send the EPUB with the caption /tts.\n"
+        "Options: a range and a voice, e.g. /tts 1-10 guy\n"
+        "/ttsvoice lets you hear the voices and pick your default.\n"
+        f"Voices: {', '.join(tts_core.VOICES)} (default {tts_core.DEFAULT_VOICE})\n"
+        f"Limits: up to {TTS_MAX_CHAPTERS} chapters per request, {TTS_DAILY_CHAPTERS} a day, EPUB up to {TTS_MAX_FILE_MB} MB.\n"
+        "Each chapter arrives as its own audio file.\n"
+        "/tts cancel stops your request."
+    )
+
+
+def _tts_prepare_and_queue(message, doc, args):
+    chat_id, user = message.chat.id, message.from_user
+    is_admin = user.id in ADMIN_USER_ID
+    tmp = os.path.join(tempfile.gettempdir(), f"tts_prep_{uuid.uuid4().hex}")
+    try:
+        first, last, voice_arg, err = _tts_parse_args(args)
+        if err:
+            return safe_send_message(chat_id, err)
+        if not (doc.file_name or "").lower().endswith(".epub"):
+            return safe_send_message(chat_id, "❌ Please use an .epub file.")
+        if (doc.file_size or 0) > TTS_MAX_FILE_MB * 1024 * 1024:
+            return safe_send_message(chat_id, f"❌ That file is over {TTS_MAX_FILE_MB} MB, which is the most I can open.")
+
+        conn = get_db_connection()
+        if not conn:
+            return safe_send_message(chat_id, "❌ Database error.")
+        try:
+            with conn.cursor() as cur:
+                cur.execute("SELECT is_banned FROM user_controls WHERE user_id = %s;", (user.id,))
+                row = cur.fetchone()
+                if row and row["is_banned"]:
+                    return safe_send_message(chat_id, "🚫 You cannot use this bot.")
+                if not is_admin:
+                    cur.execute("SELECT 1 FROM tts_jobs WHERE user_id = %s AND status IN ('pending','running') LIMIT 1;", (user.id,))
+                    if cur.fetchone():
+                        return safe_send_message(chat_id, "⏳ You already have an audio request in progress. Wait for it, or send /tts cancel.")
+                    cur.execute(
+                        "SELECT COALESCE(SUM(chap_to - chap_from + 1), 0) AS n FROM tts_jobs "
+                        "WHERE user_id = %s AND status <> 'cancelled' AND created_at >= NOW() - INTERVAL '24 hours';",
+                        (user.id,),
+                    )
+                    used = int(cur.fetchone()["n"] or 0)
+                else:
+                    used = 0
+        finally:
+            conn.close()
+
+        wait = safe_send_message(chat_id, "🔎 Reading the EPUB…")
+        os.makedirs(tmp, exist_ok=True)
+        path = os.path.join(tmp, "book.epub")
+        try:
+            _tts_fetch_file(doc.file_id, path)
+            chapters = tts_core.read_epub_chapters(path)
+            book = tts_core.book_title(path) or (doc.file_name or "Book")
+        except tts_core.TTSError as error:
+            return safe_send_message(chat_id, f"❌ {error}")
+        except Exception as error:
+            return safe_send_message(chat_id, f"❌ I couldn't download that file ({type(error).__name__}).")
+
+        total = len(chapters)
+        last = min(last or (first + (TTS_MAX_CHAPTERS if not is_admin else 100) - 1), total)
+        if first > total:
+            return safe_send_message(chat_id, f"❌ That EPUB has {total} readable chapters, so {first} is out of range.")
+        count = last - first + 1
+        if not is_admin:
+            if count > TTS_MAX_CHAPTERS:
+                return safe_send_message(chat_id, f"❌ At most {TTS_MAX_CHAPTERS} chapters per request. Try /tts {first}-{first + TTS_MAX_CHAPTERS - 1}.")
+            if used + count > TTS_DAILY_CHAPTERS:
+                return safe_send_message(chat_id, f"❌ Daily limit: {TTS_DAILY_CHAPTERS} chapters per 24 hours ({max(0, TTS_DAILY_CHAPTERS - used)} left).")
+
+        minutes = sum(tts_core.estimate_minutes(c["text"]) for c in chapters[first - 1:last])
+        voice = tts_core.resolve_voice(voice_arg) if voice_arg else (_tts_saved_voice(user.id) or tts_core.resolve_voice(None))
+        conn = get_db_connection()
+        if not conn:
+            return safe_send_message(chat_id, "❌ Database error.")
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "INSERT INTO tts_jobs (user_id, chat_id, file_id, book, voice, chap_from, chap_to, next_index) "
+                    "VALUES (%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id;",
+                    (user.id, chat_id, doc.file_id, book[:200], voice, first, last, first),
+                )
+                job_id = cur.fetchone()["id"]
+            conn.commit()
+        finally:
+            conn.close()
+        safe_send_message(
+            chat_id,
+            f"🔊 Queued (#{job_id}): chapters {first}-{last} of {total}, about {_tts_duration(minutes)} of audio.\n"
+            f"Voice: {voice} (change it with /ttsvoice). Each chapter is sent as soon as it is ready; expect roughly "
+            f"{_tts_duration(max(1, minutes // 8))} in total.",
+        )
+    except Exception as error:
+        print(f"[TTS] queue error: {error}")
+        safe_send_message(chat_id, "❌ Something went wrong. Please try again.")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _tts_cancel(message):
+    conn = get_db_connection()
+    if not conn:
+        return safe_send_message(message.chat.id, "❌ Database error.")
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "UPDATE tts_jobs SET status='cancelled', updated_at=NOW() "
+                "WHERE user_id=%s AND status IN ('pending','running') RETURNING id;",
+                (message.from_user.id,),
+            )
+            n = len(cur.fetchall())
+        conn.commit()
+    finally:
+        conn.close()
+    safe_send_message(message.chat.id, "🛑 Audio request cancelled." if n else "You have no audio request running.")
+
+
+def _tts_entry(message, doc):
+    parts = (message.text or message.caption or "").split()[1:]
+    if parts and parts[0].lower() == "cancel":
+        return _tts_cancel(message)
+    if doc is None:
+        return safe_send_message(message.chat.id, _tts_help())
+    threading.Thread(target=_tts_prepare_and_queue, args=(message, doc, parts), daemon=True).start()
+
+
+if TTS_ENABLED and SERVER_ID == "s4":
+    @bot.message_handler(commands=["tts"])
+    def tts_command(message):
+        reply = getattr(message, "reply_to_message", None)
+        _tts_entry(message, getattr(reply, "document", None) if reply else None)
+
+    @bot.message_handler(commands=["ttsvoice", "ttsvoices"])
+    def tts_voice_command(message):
+        _tts_voice_picker(message.chat.id, message.from_user.id)
+
+    @bot.callback_query_handler(func=lambda call: (call.data or "").startswith("ttsv:"))
+    def tts_voice_sample(call):
+        key = call.data.split(":", 1)[1]
+        if key not in tts_core.VOICES:
+            return bot.answer_callback_query(call.id)
+        bot.answer_callback_query(call.id, "Making a sample…")
+        chat_id = call.message.chat.id
+
+        def _sample():
+            path = os.path.join(tempfile.gettempdir(), f"tts_sample_{uuid.uuid4().hex[:8]}.mp3")
+            try:
+                asyncio.run(tts_core.synth_chapter("", tts_core.SAMPLE_TEXT, tts_core.VOICES[key], path))
+                markup = telebot.types.InlineKeyboardMarkup()
+                markup.row(telebot.types.InlineKeyboardButton(
+                    f"✅ Use {tts_core.VOICE_LABELS[key].split(' · ')[0]}", callback_data=f"ttsu:{key}"))
+                with open(path, "rb") as fh:
+                    bot.send_audio(chat_id, fh, title=tts_core.VOICE_LABELS[key], performer="Voice sample",
+                                   reply_markup=markup, timeout=120)
+            except Exception as error:
+                print(f"[TTS] sample failed: {error}")
+                safe_send_message(chat_id, "❌ I couldn't make a sample right now. Try again in a moment.")
+            finally:
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+
+        threading.Thread(target=_sample, daemon=True).start()
+
+    @bot.callback_query_handler(func=lambda call: (call.data or "").startswith("ttsu:"))
+    def tts_voice_use(call):
+        key = call.data.split(":", 1)[1]
+        if key not in tts_core.VOICES:
+            return bot.answer_callback_query(call.id)
+        ok = _tts_save_voice(call.from_user.id, tts_core.VOICES[key])
+        bot.answer_callback_query(
+            call.id, f"Voice set: {tts_core.VOICE_LABELS[key]}" if ok else "Couldn't save, try again", show_alert=False)
+
+    @bot.message_handler(
+        content_types=["document"],
+        func=lambda m: (m.caption or "").strip().lower().split("@")[0].split(" ")[0] == "/tts",
+    )
+    def tts_document(message):
+        _tts_entry(message, message.document)
+
+
+def _tts_send_audio(chat_id, path, title, book, caption):
+    for attempt in range(3):
+        try:
+            with open(path, "rb") as fh:
+                return bot.send_audio(chat_id, fh, title=title[:100], performer=book[:100], caption=caption[:1000], timeout=300)
+        except telebot.apihelper.ApiTelegramException as error:
+            if error.error_code == 429:
+                time.sleep(int(error.result_json.get("parameters", {}).get("retry_after", 5)) + 1)
+                continue
+            raise
+    raise RuntimeError("Telegram kept refusing the audio file")
+
+
+def _tts_job_status(job_id):
+    conn = get_db_connection()
+    if not conn:
+        return None
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT status FROM tts_jobs WHERE id=%s;", (job_id,))
+            row = cur.fetchone()
+        conn.commit()
+        return row["status"] if row else None
+    finally:
+        conn.close()
+
+
+def _tts_update(job_id, **fields):
+    conn = get_db_connection()
+    if not conn:
+        return
+    try:
+        sets = ", ".join(f"{k}=%s" for k in fields)
+        with conn.cursor() as cur:
+            cur.execute(f"UPDATE tts_jobs SET {sets}, updated_at=NOW() WHERE id=%s AND run_id=%s;",
+                        (*fields.values(), job_id, RUN_ID))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _tts_run_job(job):
+    job_id, chat_id = job["id"], job["chat_id"]
+    tmp = os.path.join(tempfile.gettempdir(), f"tts_{job_id}_{uuid.uuid4().hex[:6]}")
+    os.makedirs(tmp, exist_ok=True)
+    try:
+        path = os.path.join(tmp, "book.epub")
+        _tts_fetch_file(job["file_id"], path)
+        chapters = tts_core.read_epub_chapters(path)
+        book = job["book"] or "Book"
+        index = job["next_index"]
+        while index <= job["chap_to"]:
+            if _tts_job_status(job_id) != "running":
+                return  # cancelled
+            chapter = chapters[index - 1]
+            out = os.path.join(tmp, f"{index}.mp3")
+            asyncio.run(tts_core.synth_chapter(
+                chapter["title"], chapter["text"], job["voice"], out,
+                should_stop=lambda: _tts_job_status(job_id) != "running",
+            ))
+            if _tts_job_status(job_id) != "running":
+                return
+            _tts_send_audio(chat_id, out, chapter["title"], book,
+                            f"🔊 {chapter['title']} ({index}/{len(chapters)})")
+            os.remove(out)
+            index += 1
+            _tts_update(job_id, next_index=index)
+        _tts_update(job_id, status="done")
+        safe_send_message(chat_id, f"✅ Audio finished: chapters {job['chap_from']}-{job['chap_to']}.")
+    except Exception as error:
+        print(f"[TTS] job {job_id} failed: {error}")
+        attempts = int(job.get("attempts") or 0) + 1
+        if attempts >= 2:
+            _tts_update(job_id, status="failed", attempts=attempts, error=str(error)[:300])
+            safe_send_message(chat_id, "❌ The audio request failed. Please try again later.")
+        else:
+            _tts_update(job_id, status="pending", attempts=attempts, server_id=None, run_id=None, error=str(error)[:300])
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def tts_worker_loop():
+    while True:
+        job = None
+        conn = get_db_connection()
+        if not conn:
+            time.sleep(5)
+            continue
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "UPDATE tts_jobs SET status='running', server_id=%s, run_id=%s, updated_at=NOW() "
+                    "WHERE id = (SELECT id FROM tts_jobs WHERE status='pending' ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED) "
+                    "RETURNING *;",
+                    (SERVER_ID, RUN_ID),
+                )
+                job = cur.fetchone()
+            conn.commit()
+        except Exception as error:
+            conn.rollback()
+            print(f"[TTS] claim failed: {error}")
+        finally:
+            conn.close()
+        if job:
+            _tts_run_job(dict(job))
+        else:
+            time.sleep(3)
+
+
+def tts_reaper_loop():
+    while True:
+        time.sleep(120)
+        conn = get_db_connection()
+        if not conn:
+            continue
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "UPDATE tts_jobs SET status='pending', server_id=NULL, run_id=NULL, attempts=attempts+1, updated_at=NOW() "
+                    "WHERE status='running' AND updated_at < NOW() - make_interval(mins => %s) AND attempts < 3;",
+                    (TTS_STALE_MINUTES,),
+                )
+                cur.execute(
+                    "UPDATE tts_jobs SET status='failed', error='stalled', updated_at=NOW() "
+                    "WHERE status='running' AND updated_at < NOW() - make_interval(mins => %s) AND attempts >= 3;",
+                    (TTS_STALE_MINUTES,),
+                )
+            conn.commit()
+        except Exception as error:
+            conn.rollback()
+            print(f"[TTS] reaper: {error}")
+        finally:
+            conn.close()
+
+
+if TTS_WORKER:
+    threading.Thread(target=tts_worker_loop, daemon=True, name="tts-worker").start()
+    threading.Thread(target=tts_reaper_loop, daemon=True, name="tts-reaper").start()
+    print(f"[TTS] worker started on {SERVER_ID}")
 
 # ---------------------- RUN BOT ----------------------
 if SERVER_ID == "s4":
