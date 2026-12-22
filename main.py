@@ -5670,6 +5670,7 @@ if SERVER_ID == "s4":
             "Use /queue to view pending and running downloads.\n"
             "Use /tasks to check bot downloads for the past 24 hours.\n"
             "Use /tts on an EPUB to get it as audio chapters.\n"
+            "Use /tts help to see TTS commands and options.\n"
             "Use /sources to see supported websites.\n"
             "Use /webtoepub for tutorials to download from unsupported websites or websites that are failing.\n\n"
             "📢 Please join our main groups here @novelFinder and view our mini novel repository here @patiorjunrick1\n\n"
@@ -12415,7 +12416,8 @@ def _tts_help(is_admin=False):
         "Add each for one file per chapter: /tts 1-20 each\n"
         "all = the whole book (still split, still capped). No range asks you.\n\n"
         f"Before a combined file you get the first {TTS_PREVIEW_WORDS} words of chapter 2, "
-        "with Continue, Change voice and Cancel. The long file starts only after Continue.\n"
+        "with Continue, Change voice and Cancel. Continue queues the job; generation starts "
+        "when a worker is free.\n"
         f"Progress on a combined file updates every {TTS_PROGRESS_SECONDS}s.\n\n"
         "/ttsvoices — hear voices. Next shows more. The choice is remembered.\n"
         "/tts 1-10 guy — Guy for this job only.\n"
@@ -13185,10 +13187,10 @@ if TTS_ENABLED and SERVER_ID == "s4":
             return bot.answer_callback_query(call.id, "Already started or closed.")
         if not _tts_force_where(job_id, call.from_user.id, {"status": "pending"}, ("confirm",)):
             return bot.answer_callback_query(call.id, "Already started or closed.")
-        bot.answer_callback_query(call.id, "Started")
+        bot.answer_callback_query(call.id, "Queued")
         safe_send_message(
             call.message.chat.id,
-            f"▶️ Started #{job_id}. I'll update progress every {TTS_PROGRESS_SECONDS} seconds while a combined file is made.",
+            f"⏳ Queued #{job_id}. I'll let you know when it starts.",
         )
 
     @bot.callback_query_handler(func=lambda call: (call.data or "").startswith("ttschg:"))
@@ -13454,6 +13456,16 @@ def _tts_run_job(job):
     tmp = os.path.join(tempfile.gettempdir(), f"tts_{job_id}_{uuid.uuid4().hex[:6]}")
     os.makedirs(tmp, exist_ok=True)
     try:
+        start_notice = f"▶️ Started #{job_id}."
+        if (job.get("mode") or "each") == "combined":
+            start_notice += (
+                f" I'll update progress every {TTS_PROGRESS_SECONDS} seconds "
+                "while a combined file is made."
+            )
+        else:
+            start_notice += " I'll send audio as chapters are ready."
+        safe_send_message(chat_id, start_notice)
+
         path = os.path.join(tmp, "book.epub")
         _tts_fetch_file(job["file_id"], path)
         chapters = tts_core.read_epub_chapters(path)
