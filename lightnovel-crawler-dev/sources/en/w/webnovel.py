@@ -16,8 +16,9 @@ class WebnovelCrawler(Crawler):
     """Reads the site's own JSON API. Only free chapters are listed."""
 
     base_url = [
-        "https://m.webnovel.com/",
+        "https://webnovel.com/",
         "https://www.webnovel.com/",
+        "https://m.webnovel.com/",
     ]
 
     # book id -> [(chapter id, title)] of free chapters already found, so a second
@@ -25,7 +26,7 @@ class WebnovelCrawler(Crawler):
     _known: Dict[str, List[Tuple[str, str]]] = {}
 
     def initialize(self) -> None:
-        self.scraper.origin = "https://m.webnovel.com/"
+        self.scraper.origin = "https://webnovel.com/"
         self._token = ""
         self._chapters: Dict[str, dict] = {}  # fetched while listing, reused on download
 
@@ -77,6 +78,7 @@ class WebnovelCrawler(Crawler):
         raise LNException("Webnovel book ID was not found")
 
     def read_novel(self, novel: Novel) -> None:
+        novel.url = re.sub(r"^(https?://)(?:m|www)\.webnovel\.com", r"\1webnovel.com", novel.url, flags=re.I)
         book_id = self._book_id_from_url(novel.url)
         # The novel page already carries the book details. Reading them there avoids the
         # getBookDetail API call, which Cloudflare challenges harder than the page itself.
@@ -145,10 +147,11 @@ class WebnovelCrawler(Crawler):
     def _book_from_page(self, url: str) -> dict:
         # The phone site (m.) and the desktop site (www.) build their pages differently,
         # and either can be the one that gets through, so try the link as given, then both.
+        url = re.sub(r"^(https?://)(?:m|www)\.webnovel\.com", r"\1webnovel.com", url, flags=re.I)
         path = urlparse(url).path
         book_id = self._book_id_from_url(url)
         candidates = [url]
-        for host in ("www.webnovel.com", "m.webnovel.com"):
+        for host in ("webnovel.com", "www.webnovel.com"):
             for link in (f"https://{host}{path}", f"https://{host}/book/{book_id}"):
                 if link not in candidates:
                     candidates.append(link)
