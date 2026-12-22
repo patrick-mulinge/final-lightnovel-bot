@@ -120,15 +120,50 @@ class WebnovelCrawler(Crawler):
             for number, (chapter_id, title) in enumerate(chapters, 1)
         ]
 
-    def _book_from_page(self, url: str) -> dict:
-        try:
-            soup = self.scraper.get_soup(url)
-            tag = soup.select_one("script#__NEXT_DATA__")
-            data = json.loads(tag.string or tag.decode_contents())
-            return data["props"]["initialProps"]["pageProps"]["initData"]["bookInfo"] or {}
-        except Exception as error:
-            logger.info("Webnovel page details not available (%s), using the API", error)
+    @staticmethod
+    def _find_book(node: Any, depth: int = 0) -> dict:
+        """Find the dict that holds the book details, wherever the page put it."""
+        if depth > 8:
             return {}
+        if isinstance(node, dict):
+            info = node.get("bookInfo")
+            if isinstance(info, dict) and info.get("bookName"):
+                return info
+            if node.get("bookName") and node.get("bookId"):
+                return node
+            for value in node.values():
+                found = WebnovelCrawler._find_book(value, depth + 1)
+                if found:
+                    return found
+        elif isinstance(node, list):
+            for value in node[:50]:
+                found = WebnovelCrawler._find_book(value, depth + 1)
+                if found:
+                    return found
+        return {}
+
+    def _book_from_page(self, url: str) -> dict:
+        # The phone site (m.) and the desktop site (www.) build their pages differently,
+        # and either can be the one that gets through, so try the link as given, then both.
+        path = urlparse(url).path
+        book_id = self._book_id_from_url(url)
+        candidates = [url]
+        for host in ("www.webnovel.com", "m.webnovel.com"):
+            for link in (f"https://{host}{path}", f"https://{host}/book/{book_id}"):
+                if link not in candidates:
+                    candidates.append(link)
+        for link in candidates[:4]:
+            try:
+                soup = self.scraper.get_soup(link)
+                tag = soup.select_one("script#__NEXT_DATA__")
+                if not tag:
+                    continue
+                book = self._find_book(json.loads(tag.string or tag.decode_contents()))
+                if book.get("bookName"):
+                    return book
+            except Exception as error:
+                logger.info("Webnovel page %s gave no details (%s)", link, error)
+        return {}
 
     def _free_chapters(self, book_id: str, first_id: str) -> List[Tuple[str, str]]:
         """Follow "next chapter" from the start until the first locked chapter.
