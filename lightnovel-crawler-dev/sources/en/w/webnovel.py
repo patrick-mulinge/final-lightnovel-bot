@@ -145,28 +145,27 @@ class WebnovelCrawler(Crawler):
         return {}
 
     def _book_from_page(self, url: str) -> dict:
-        # The phone site (m.) and the desktop site (www.) build their pages differently,
-        # and either can be the one that gets through, so try the link as given, then both.
+        # One host only. Cloudflare clearances are kept per site, so trying other hosts
+        # (www., m.) here would start a fresh Cloudflare check for each one.
         url = re.sub(r"^(https?://)(?:m|www)\.webnovel\.com", r"\1webnovel.com", url, flags=re.I)
-        path = urlparse(url).path
-        book_id = self._book_id_from_url(url)
-        candidates = [url]
-        for host in ("webnovel.com", "www.webnovel.com"):
-            for link in (f"https://{host}{path}", f"https://{host}/book/{book_id}"):
-                if link not in candidates:
-                    candidates.append(link)
-        for link in candidates[:4]:
-            try:
-                soup = self.scraper.get_soup(link)
-                tag = soup.select_one("script#__NEXT_DATA__")
-                if not tag:
-                    continue
-                book = self._find_book(json.loads(tag.string or tag.decode_contents()))
-                if book.get("bookName"):
-                    return book
-            except Exception as error:
-                logger.info("Webnovel page %s gave no details (%s)", link, error)
-        return {}
+        try:
+            soup = self.scraper.get_soup(url)
+        except Exception as error:
+            print(f"[WEBNOVEL] novel page failed: {type(error).__name__}: {str(error)[:200]}")
+            return {}
+        tag = soup.select_one("script#__NEXT_DATA__")
+        if not tag:
+            title = (soup.title.get_text(strip=True) if soup.title else "")[:80]
+            print(f"[WEBNOVEL] novel page has no book data (page title: {title!r}, {len(str(soup))} bytes)")
+            return {}
+        try:
+            book = self._find_book(json.loads(tag.string or tag.decode_contents()))
+        except Exception as error:
+            print(f"[WEBNOVEL] book data unreadable: {error}")
+            return {}
+        if not book.get("bookName"):
+            print("[WEBNOVEL] book data found but has no title")
+        return book
 
     def _free_chapters(self, book_id: str, first_id: str) -> List[Tuple[str, str]]:
         """Follow "next chapter" from the start until the first locked chapter.
@@ -174,6 +173,7 @@ class WebnovelCrawler(Crawler):
         An API failure raises, so a half-read list can never replace a full one.
         """
         known = list(self._known.get(book_id, []))
+        print(f"[WEBNOVEL] reading the chapter list (one request per chapter, this can take a while)")
         next_id = first_id
         if known:
             next_id = known.pop()[0]  # ask again: it may have a new "next" by now
@@ -191,6 +191,8 @@ class WebnovelCrawler(Crawler):
             known.append((next_id, f"Chapter {number}: {name}" if name else f"Chapter {number}"))
             self._chapters[next_id] = info
             next_id = str(info.get("nextChapterId") or "")
+            if len(known) % 25 == 0:
+                print(f"[WEBNOVEL] reading chapters one by one: {len(known)} so far")
 
         self._known[book_id] = known
         return known
